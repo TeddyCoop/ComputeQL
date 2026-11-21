@@ -66,6 +66,10 @@ set "only_treerows8h=0"
 if /i "%~1"=="treerows8h" (
   set "only_treerows8h=1"
 )
+set "only_treeshort=0"
+if /i "%~1"=="treeshort" (
+  set "only_treeshort=1"
+)
 set "only_treerows8x=0"
 if /i "%~1"=="treerows8x" (
   set "only_treerows8x=1"
@@ -242,6 +246,10 @@ if "%only_treerows8%"=="1" (
   goto :finish
 )
 
+if "%only_treeshort%"=="1" (
+  call :treeshort
+  goto :finish
+)
 if "%only_treerows8h%"=="1" (
   call :treerows8h
   goto :finish
@@ -842,6 +850,17 @@ for %%n in (5000000 20000000 100000000) do (
 )
 for /l %%i in (1,1,3) do (
   call :run spin_tree8h sweep_20000000_%%i bench_reports\perquery_compile_report.md "bench_perquery_compile.exe --rows=20000000 --sweep --warmup --treespec --specvariant=4 --spinwarm --seed=%SEED% --setting=QE_SPIRV_DISK_CACHE:0"
+)
+exit /b 0
+
+
+::~
+:: the specialized module with the short circuit of the operators (scan_filter_spec_sc.comp, QE_SCAN_FILTER_SPEC:5)
+:treeshort
+for %%n in (5000000 20000000 100000000) do (
+  for /l %%i in (1,1,3) do (
+    call :run spin_treeshort shapes_%%n_%%i bench_reports\perquery_compile_report.md "bench_perquery_compile.exe --rows=%%n --shapes=40 --seed=%SEED% --treespec --specvariant=5 --spinwarm --setting=QE_SPIRV_DISK_CACHE:0"
+  )
 )
 exit /b 0
 

@@ -1903,8 +1903,11 @@ internal GPU_Kernel*
 qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name)
 {
   QK_State* state = &g_qk_state;
-  U32 values[29] = {0};
+  U32 values[30] = {0};
   U32 hybrid_stack[16] = {0};
+  U32 start_stack[16] = {0};
+  U32 skip_lengths[16] = {0};
+  U32 gates = 0;
   U32 leaf_count = 0;
   U32 token_count = 0;
   U32 tokens = 0;
@@ -1963,6 +1966,7 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
       // tec: variant 4 marks the plain comparisons that are terms of the top level AND chain, the leaves scan_simple's layout takes in the generated conjunctions
       B32 plain = kind == 1 && a_op != QE_Opcode_CmpNe && (a_type == 1 || a_type == 3 || a_type == 4 || a_type == COLTYPE_I32);
       hybrid_stack[depth] = plain ? 1u << leaf_count : 0u;
+      start_stack[depth] = token_count;
       leaf_count += 1;
       tokens |= 1u << (2 * token_count);
       token_count += 1;
@@ -1974,6 +1978,10 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
       {
         return 0;
       }
+      // tec: the right operand starts at start_stack[depth - 1], for variant 5 that token carries the length of the operand and the gate
+      U32 right_start = start_stack[depth - 1];
+      skip_lengths[right_start] = token_count - right_start;
+      gates |= (opcode == QE_Opcode_And ? 2u : 3u) << (2 * right_start);
       hybrid_stack[depth - 2] = opcode == QE_Opcode_And ? (hybrid_stack[depth - 2] | hybrid_stack[depth - 1]) : 0u;
       tokens |= (opcode == QE_Opcode_And ? 2u : 3u) << (2 * token_count);
       token_count += 1;
@@ -1997,23 +2005,39 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
   values[26] = token_count;
   values[27] = variant == 3 ? 1 : 0;
   values[28] = variant == 4 ? hybrid_stack[0] : 0;
+  if (variant == 5)
+  {
+    // tec: variant 5 is scan_filter_spec_sc.comp, ids 27 to 29 are its own and replace the ones of variants 3 and 4 above
+    values[27] = 0;
+    values[28] = 0;
+    values[29] = gates;
+    for (U32 i = 0; i < 8; i += 1)
+    {
+      values[27] |= skip_lengths[i] << (4 * i);
+    }
+    for (U32 i = 8; i < 15; i += 1)
+    {
+      values[28] |= skip_lengths[i] << (4 * (i - 8));
+    }
+  }
   String8 bytes = str8((U8*)values, sizeof(values));
-  U64 key = u64_hash_from_str8(bytes) ^ (variant >= 2 ? 0x5fc1f17e25bec001ull : 0x5fc1f17e25bec000ull);
+  U64 key = u64_hash_from_str8(bytes) ^ (variant == 5 ? 0x5fc1f17e25bec002ull : variant >= 2 ? 0x5fc1f17e25bec001ull : 0x5fc1f17e25bec000ull);
   U64 check = qk_check_hash(bytes);
   String8 name = qk_kernel_name(key, check);
   GPU_Kernel* kernel = gpu_kernel_alloc_from_spirv_spec(name, str8_zero(), values, ArrayCount(values));
   if (!kernel)
   {
-    // tec: variants 2, 3 and 4 are scan_filter_spec8.comp, the same tree on the 8 rows per thread layout of scan_simple, 3 with the early exit of a thread whose rows are all decided, 4 with the hybrid evaluation of the conjunctions
-    String8* spirv = variant >= 2 ? &state->filter_spec8_spirv : &state->filter_spec_spirv;
-    B32* spirv_tried = variant >= 2 ? &state->filter_spec8_spirv_tried : &state->filter_spec_spirv_tried;
+    // tec: variant 5 is scan_filter_spec_sc.comp, the module of variant 1 with the short circuit of the operators. variants 2, 3 and 4 are scan_filter_spec8.comp, the same tree on the 8 rows per thread layout of scan_simple, 3 with the early exit of a thread whose rows are all decided, 4 with the hybrid evaluation of the conjunctions
+    B32 rows8 = variant >= 2 && variant <= 4;
+    String8* spirv = variant == 5 ? &state->filter_spec_sc_spirv : rows8 ? &state->filter_spec8_spirv : &state->filter_spec_spirv;
+    B32* spirv_tried = variant == 5 ? &state->filter_spec_sc_spirv_tried : rows8 ? &state->filter_spec8_spirv_tried : &state->filter_spec_spirv_tried;
     os_mutex_take(state->lock);
     B32 tried = *spirv_tried;
     *spirv_tried = 1;
     os_mutex_drop(state->lock);
     if (!tried)
     {
-      *spirv = qk_library_spirv(state->arena, variant >= 2 ? str8_lit("scan_filter_spec8") : str8_lit("scan_filter_spec"));
+      *spirv = qk_library_spirv(state->arena, variant == 5 ? str8_lit("scan_filter_spec_sc") : rows8 ? str8_lit("scan_filter_spec8") : str8_lit("scan_filter_spec"));
     }
     if (spirv->size == 0)
     {
