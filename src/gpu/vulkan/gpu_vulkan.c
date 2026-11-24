@@ -63,7 +63,7 @@ gpu_vulkan_init(void)
   g_vulkan_state = push_array(arena, GPU_VulkanState, 1);
   g_vulkan_state->arena = arena;
   
-  U64 kernel_cache_cap = settings_u64(str8_lit("GPU_VULKAN_MAX_CACHED_KERNELS"), 32);
+  U64 kernel_cache_cap = settings_u64(str8_lit("GPU_VULKAN_MAX_CACHED_KERNELS"), 64);
   if (kernel_cache_cap < 16)
   {
     log_error("settings: GPU_VULKAN_MAX_CACHED_KERNELS (%llu) is below the safe minimum (16) - using the minimum instead", kernel_cache_cap);
@@ -314,6 +314,10 @@ gpu_vulkan_init(void)
   VkPhysicalDeviceProperties device_props;
   vkGetPhysicalDeviceProperties(selected, &device_props);
   g_vulkan_state->timestamp_period_ns = device_props.limits.timestampPeriod;
+  // tec: the paper's logs name the device and the limits its kernels depend on, so a run can be compared with another machine
+  log_info("vulkan device: %s, driver version 0x%x, api %u.%u.%u, maxPerStageDescriptorStorageBuffers %u, maxPushConstantsSize %u, maxComputeSharedMemorySize %u, timestampPeriod %.3f ns",
+           device_props.deviceName, device_props.driverVersion, VK_VERSION_MAJOR(device_props.apiVersion), VK_VERSION_MINOR(device_props.apiVersion), VK_VERSION_PATCH(device_props.apiVersion),
+           device_props.limits.maxPerStageDescriptorStorageBuffers, device_props.limits.maxPushConstantsSize, device_props.limits.maxComputeSharedMemorySize, device_props.limits.timestampPeriod);
   
   //- tec: optional VK_EXT_memory_budget for free-memory queries
   U32 ext_count = 0;

@@ -287,6 +287,13 @@ pc_where(Arena* arena, PC_Shape* shape, U64 variant)
 // tec: the first value of the result of the last run, the count of a SELECT COUNT(*)
 global U64 g_pc_last_value = 0;
 
+// tec: the engine's GPU timestamps of the last dispatch batch of a run, next to the host time, so the report shows how much of a steady time is the kernel and how much is submission and readback
+global U64 g_pc_last_gpu_us = 0;
+#define PC_GPU_PAIR_CAP 8192
+global F64 g_pc_gpu_host_ms[PC_GPU_PAIR_CAP];
+global F64 g_pc_gpu_kernel_ms[PC_GPU_PAIR_CAP];
+global U32 g_pc_gpu_pair_count = 0;
+
 internal F64
 pc_run_once(CQL_Database* database, String8 sql, U64* out_rows, U64* out_checksum)
 {
@@ -304,6 +311,7 @@ pc_run_once(CQL_Database* database, String8 sql, U64* out_rows, U64* out_checksu
   g_pc_last_value = (result.is_materialized && result.materialized.count > 0 && result.materialized.column_count > 0) ? (U64)result.materialized.columns[0].numeric_values[0] : 0;
   cql_database_release_temp_tables_from(database, temp_mark);
   U64 t1 = os_now_microseconds();
+  g_pc_last_gpu_us = gpu_get_executed_kernel_time_microseconds();
   scratch_end(scratch);
   *out_rows = rows;
   *out_checksum = checksum;
@@ -346,11 +354,50 @@ pc_steady(CQL_Database* database, String8 sql, U64* out_rows, U64* out_checksum)
       pc_run_once(database, sql, out_rows, out_checksum);
     }
   }
+  F64 gpu_samples[BENCH_TIMED_RUNS];
   for (U32 i = 0; i < BENCH_TIMED_RUNS; i++)
   {
     samples[i] = pc_run_once(database, sql, out_rows, out_checksum);
+    gpu_samples[i] = (F64)g_pc_last_gpu_us / 1000.0;
   }
-  return pc_median(samples, BENCH_TIMED_RUNS);
+  F64 host_ms = pc_median(samples, BENCH_TIMED_RUNS);
+  F64 kernel_ms = pc_median(gpu_samples, BENCH_TIMED_RUNS);
+  if (g_pc_gpu_pair_count < PC_GPU_PAIR_CAP)
+  {
+    g_pc_gpu_host_ms[g_pc_gpu_pair_count] = host_ms;
+    g_pc_gpu_kernel_ms[g_pc_gpu_pair_count] = kernel_ms;
+    g_pc_gpu_pair_count += 1;
+  }
+  return host_ms;
+}
+
+// tec: one line at the end of a run: over every steady measurement, the median host time, the median GPU time of the last batch and the median of their ratio
+internal void
+pc_print_gpu_summary(void)
+{
+  if (g_pc_gpu_pair_count == 0)
+  {
+    return;
+  }
+  F64 ratios[PC_GPU_PAIR_CAP];
+  F64 hosts[PC_GPU_PAIR_CAP];
+  F64 kernels[PC_GPU_PAIR_CAP];
+  U32 n = 0;
+  for (U32 i = 0; i < g_pc_gpu_pair_count; i++)
+  {
+    if (g_pc_gpu_host_ms[i] > 0.0)
+    {
+      ratios[n] = g_pc_gpu_kernel_ms[i] / g_pc_gpu_host_ms[i];
+      hosts[n] = g_pc_gpu_host_ms[i];
+      kernels[n] = g_pc_gpu_kernel_ms[i];
+      n += 1;
+    }
+  }
+  if (n == 0)
+  {
+    return;
+  }
+  printf("gpu summary: %u steady measurements, median host %.3f ms, median kernel (last batch) %.3f ms, median kernel/host %.3f\n", n, pc_median(hosts, n), pc_median(kernels, n), pc_median(ratios, n));
 }
 
 
@@ -827,6 +874,7 @@ entry_point(CmdLine* cmdline)
     {
       os_make_directory(str8_lit("bench_reports/"));
     }
+    pc_print_gpu_summary();
     bench_report_write(report, str8_lit("bench_reports/perquery_compile_report.md"));
     arena_release(arena);
     log_release();
@@ -854,6 +902,7 @@ entry_point(CmdLine* cmdline)
     {
       os_make_directory(str8_lit("bench_reports/"));
     }
+    pc_print_gpu_summary();
     bench_report_write(report, str8_lit("bench_reports/perquery_compile_report.md"));
     arena_release(arena);
     log_release();
@@ -1210,6 +1259,7 @@ entry_point(CmdLine* cmdline)
   {
     os_make_directory(str8_lit("bench_reports/"));
   }
+  pc_print_gpu_summary();
   bench_report_write(report, str8_lit("bench_reports/perquery_compile_report.md"));
 
   arena_release(arena);

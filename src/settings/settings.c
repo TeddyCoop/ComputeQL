@@ -7,7 +7,7 @@ settings_init(void)
   g_settings_state->slot_count = 256;
   g_settings_state->slots = push_array(arena, Settings_Entry*, g_settings_state->slot_count);
   
-  settings_set(str8_lit("GPU_VULKAN_MAX_CACHED_KERNELS"), str8_lit("16"));
+  settings_set(str8_lit("GPU_VULKAN_MAX_CACHED_KERNELS"), str8_lit("64"));
   settings_set(str8_lit("GPU_VULKAN_MAX_POOLED_BUFFERS"), str8_lit("128"));
   settings_set(str8_lit("GPU_VULKAN_POOLED_BUFFER_HASH_SLOTS"), str8_lit("256"));
   settings_set(str8_lit("GPU_BATCH_MAX_PENDING_READS"), str8_lit("8"));
