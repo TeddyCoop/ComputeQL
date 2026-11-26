@@ -49,6 +49,14 @@ layout(local_size_x = 256) in;
 #define COLTYPE_DECIMAL   11
 #define COLTYPE_ENUM      12
 
+// tec: QE_SCAN_FILTER_SPEC_SMALL inserts both defines after the version line, so that a module holds only the leaves and the leaf kinds of one tree. the defaults are the full module
+#ifndef QE_TREE_LEAVES
+#define QE_TREE_LEAVES 8
+#endif
+#ifndef QE_TREE_STRINGS
+#define QE_TREE_STRINGS 1
+#endif
+
 #define MAX_STACK 8
 
 layout(std430, binding = 1) readonly buffer NumConstsBuf  { uint num_consts[]; };
@@ -285,6 +293,7 @@ eval_leaf(uint a, uint b, uint c, uint row)
     }
     return false;
   }
+#if QE_TREE_STRINGS
   if (kind == 2u) { return str_eq(slot, row, b, c); }
   if (kind == 3u) { return !str_eq(slot, row, b, c); }
   if (kind == 4u) { return str_contains(slot, row, b, c); }
@@ -292,6 +301,7 @@ eval_leaf(uint a, uint b, uint c, uint row)
   if (kind == 6u) { return str_cmp3(slot, row, b, c) > 0; }
   if (kind == 7u) { return str_cmp3(slot, row, b, c) <= 0; }
   if (kind == 8u) { return str_cmp3(slot, row, b, c) >= 0; }
+#endif
   return kind == 9u;
 }
 
@@ -321,31 +331,59 @@ main()
   {
     uint leaf_bits = 0u;
     leaf_bits |= (SPEC_LEAVES > 0u && eval_leaf(SPEC_A0, SPEC_B0, SPEC_C0, row)) ? 1u : 0u;
+#if QE_TREE_LEAVES > 1
     leaf_bits |= (SPEC_LEAVES > 1u && eval_leaf(SPEC_A1, SPEC_B1, SPEC_C1, row)) ? 2u : 0u;
+#endif
+#if QE_TREE_LEAVES > 2
     leaf_bits |= (SPEC_LEAVES > 2u && eval_leaf(SPEC_A2, SPEC_B2, SPEC_C2, row)) ? 4u : 0u;
+#endif
+#if QE_TREE_LEAVES > 3
     leaf_bits |= (SPEC_LEAVES > 3u && eval_leaf(SPEC_A3, SPEC_B3, SPEC_C3, row)) ? 8u : 0u;
+#endif
+#if QE_TREE_LEAVES > 4
     leaf_bits |= (SPEC_LEAVES > 4u && eval_leaf(SPEC_A4, SPEC_B4, SPEC_C4, row)) ? 16u : 0u;
+#endif
+#if QE_TREE_LEAVES > 5
     leaf_bits |= (SPEC_LEAVES > 5u && eval_leaf(SPEC_A5, SPEC_B5, SPEC_C5, row)) ? 32u : 0u;
+#endif
+#if QE_TREE_LEAVES > 6
     leaf_bits |= (SPEC_LEAVES > 6u && eval_leaf(SPEC_A6, SPEC_B6, SPEC_C6, row)) ? 64u : 0u;
+#endif
+#if QE_TREE_LEAVES > 7
     leaf_bits |= (SPEC_LEAVES > 7u && eval_leaf(SPEC_A7, SPEC_B7, SPEC_C7, row)) ? 128u : 0u;
+#endif
     uint stack_bits = 0u;
     uint sp = 0u;
     uint next_leaf = 0u;
     TOKEN(0u)
+#if QE_TREE_LEAVES > 1
     TOKEN(1u)
     TOKEN(2u)
+#endif
+#if QE_TREE_LEAVES > 2
     TOKEN(3u)
     TOKEN(4u)
+#endif
+#if QE_TREE_LEAVES > 3
     TOKEN(5u)
     TOKEN(6u)
+#endif
+#if QE_TREE_LEAVES > 4
     TOKEN(7u)
     TOKEN(8u)
+#endif
+#if QE_TREE_LEAVES > 5
     TOKEN(9u)
     TOKEN(10u)
+#endif
+#if QE_TREE_LEAVES > 6
     TOKEN(11u)
     TOKEN(12u)
+#endif
+#if QE_TREE_LEAVES > 7
     TOKEN(13u)
     TOKEN(14u)
+#endif
     matched = (stack_bits & 1u) != 0u;
   }
 

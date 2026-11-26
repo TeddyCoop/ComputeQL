@@ -456,7 +456,7 @@ qk_spirv_compile(Arena* arena, String8 source)
 // shaderc is required, there are no precompiled kernels to fall back on
 
 internal String8
-qk_library_spirv(Arena* arena, String8 name)
+qk_library_spirv_defines(Arena* arena, String8 name, String8 defines)
 {
   String8 result = {0};
   Temp scratch = scratch_begin(&arena, 1);
@@ -469,12 +469,28 @@ qk_library_spirv(Arena* arena, String8 name)
     if (file_size > 0)
     {
       String8 source = os_string_from_file_range(scratch.arena, file, r1u64(0, file_size));
+      if (defines.size > 0)
+      {
+        U64 version_size = 0;
+        while (version_size < source.size && source.str[version_size] != '\n')
+        {
+          version_size += 1;
+        }
+        version_size = Min(version_size + 1, source.size);
+        source = push_str8f(scratch.arena, "%.*s%.*s%.*s", (int)version_size, source.str, str8_varg(defines), (int)(source.size - version_size), source.str + version_size);
+      }
       result = qk_spirv_compile(arena, source);
     }
     os_file_close(file);
   }
   scratch_end(scratch);
   return result;
+}
+
+internal String8
+qk_library_spirv(Arena* arena, String8 name)
+{
+  return qk_library_spirv_defines(arena, name, str8_zero());
 }
 
 // tec: call once after gpu_init
@@ -1908,11 +1924,18 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
   U32 start_stack[16] = {0};
   U32 skip_lengths[16] = {0};
   U32 gates = 0;
+  // tec: variant 6, per stack entry the first leaf of the operand and the leaves whose true or false target is still open
+  U32 jump_first[16] = {0};
+  U32 jump_true[16] = {0};
+  U32 jump_false[16] = {0};
+  U32 target_true[QK_SPEC_MAX_LEAVES] = {0};
+  U32 target_false[QK_SPEC_MAX_LEAVES] = {0};
   U32 leaf_count = 0;
   U32 token_count = 0;
   U32 tokens = 0;
   U32 depth = 0;
   U32 ip = 0;
+  B32 has_strings = 0;
   while (ip < word_count)
   {
     U32 opcode = words[ip++];
@@ -1963,10 +1986,15 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
       values[1 + 3 * leaf_count + 0] = kind | (a_slot << 8) | (a_type << 16) | (a_op << 24);
       values[1 + 3 * leaf_count + 1] = b;
       values[1 + 3 * leaf_count + 2] = c;
+      // tec: kinds 2 to 8 are the string comparisons
+      has_strings |= kind >= 2 && kind <= 8;
       // tec: variant 4 marks the plain comparisons that are terms of the top level AND chain, the leaves scan_simple's layout takes in the generated conjunctions
       B32 plain = kind == 1 && a_op != QE_Opcode_CmpNe && (a_type == 1 || a_type == 3 || a_type == 4 || a_type == COLTYPE_I32);
       hybrid_stack[depth] = plain ? 1u << leaf_count : 0u;
       start_stack[depth] = token_count;
+      jump_first[depth] = leaf_count;
+      jump_true[depth] = 1u << leaf_count;
+      jump_false[depth] = 1u << leaf_count;
       leaf_count += 1;
       tokens |= 1u << (2 * token_count);
       token_count += 1;
@@ -1983,6 +2011,21 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
       skip_lengths[right_start] = token_count - right_start;
       gates |= (opcode == QE_Opcode_And ? 2u : 3u) << (2 * right_start);
       hybrid_stack[depth - 2] = opcode == QE_Opcode_And ? (hybrid_stack[depth - 2] | hybrid_stack[depth - 1]) : 0u;
+      // tec: a true left side of an AND, and a false one of an OR, go on to the right side. the other exits of both sides stay open
+      B32 is_and = opcode == QE_Opcode_And;
+      for (U32 i = 0; i < QK_SPEC_MAX_LEAVES; i += 1)
+      {
+        if (is_and && (jump_true[depth - 2] & (1u << i)))
+        {
+          target_true[i] = jump_first[depth - 1];
+        }
+        if (!is_and && (jump_false[depth - 2] & (1u << i)))
+        {
+          target_false[i] = jump_first[depth - 1];
+        }
+      }
+      jump_true[depth - 2] = is_and ? jump_true[depth - 1] : (jump_true[depth - 2] | jump_true[depth - 1]);
+      jump_false[depth - 2] = is_and ? (jump_false[depth - 2] | jump_false[depth - 1]) : jump_false[depth - 1];
       tokens |= (opcode == QE_Opcode_And ? 2u : 3u) << (2 * token_count);
       token_count += 1;
       depth -= 1;
@@ -2020,8 +2063,28 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
       values[28] |= skip_lengths[i] << (4 * (i - 8));
     }
   }
+  if (variant == 6)
+  {
+    // tec: variant 6 is scan_filter_spec_jump.comp, the targets are all it needs of the tree. 8 is a match, 9 is not
+    values[25] = 0;
+    values[26] = 0;
+    values[27] = 0;
+    values[28] = 0;
+    for (U32 i = 0; i < leaf_count; i += 1)
+    {
+      U32 on_true = (jump_true[0] & (1u << i)) ? 8 : target_true[i];
+      U32 on_false = (jump_false[0] & (1u << i)) ? 9 : target_false[i];
+      values[27] |= on_true << (4 * i);
+      values[28] |= on_false << (4 * i);
+    }
+  }
+  B32 small_module = (variant == 1 || variant == 5 || variant == 6) && settings_u64(str8_lit("QE_SCAN_FILTER_SPEC_SMALL"), 0) != 0;
   String8 bytes = str8((U8*)values, sizeof(values));
-  U64 key = u64_hash_from_str8(bytes) ^ (variant == 5 ? 0x5fc1f17e25bec002ull : variant >= 2 ? 0x5fc1f17e25bec001ull : 0x5fc1f17e25bec000ull);
+  U64 key = u64_hash_from_str8(bytes) ^ (variant == 6 ? 0x5fc1f17e25bec003ull : variant == 5 ? 0x5fc1f17e25bec002ull : variant >= 2 ? 0x5fc1f17e25bec001ull : 0x5fc1f17e25bec000ull);
+  if (small_module)
+  {
+    key ^= 0x00000000a5a5a5a0ull;
+  }
   U64 check = qk_check_hash(bytes);
   String8 name = qk_kernel_name(key, check);
   GPU_Kernel* kernel = gpu_kernel_alloc_from_spirv_spec(name, str8_zero(), values, ArrayCount(values));
@@ -2029,18 +2092,34 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
   {
     // tec: variant 5 is scan_filter_spec_sc.comp, the module of variant 1 with the short circuit of the operators. variants 2, 3 and 4 are scan_filter_spec8.comp, the same tree on the 8 rows per thread layout of scan_simple, 3 with the early exit of a thread whose rows are all decided, 4 with the hybrid evaluation of the conjunctions
     B32 rows8 = variant >= 2 && variant <= 4;
-    String8* spirv = variant == 5 ? &state->filter_spec_sc_spirv : rows8 ? &state->filter_spec8_spirv : &state->filter_spec_spirv;
-    B32* spirv_tried = variant == 5 ? &state->filter_spec_sc_spirv_tried : rows8 ? &state->filter_spec8_spirv_tried : &state->filter_spec_spirv_tried;
+    String8* spirv = variant == 6 ? &state->filter_spec_jump_spirv : variant == 5 ? &state->filter_spec_sc_spirv : rows8 ? &state->filter_spec8_spirv : &state->filter_spec_spirv;
+    B32* spirv_tried = variant == 6 ? &state->filter_spec_jump_spirv_tried : variant == 5 ? &state->filter_spec_sc_spirv_tried : rows8 ? &state->filter_spec8_spirv_tried : &state->filter_spec_spirv_tried;
+    if (small_module)
+    {
+      U32 module = variant == 6 ? 2 : variant == 5 ? 1 : 0;
+      spirv = &state->filter_spec_small_spirv[module][leaf_count - 1][has_strings];
+      spirv_tried = &state->filter_spec_small_spirv_tried[module][leaf_count - 1][has_strings];
+    }
     os_mutex_take(state->lock);
     B32 tried = *spirv_tried;
     *spirv_tried = 1;
     os_mutex_drop(state->lock);
     if (!tried)
     {
-      *spirv = qk_library_spirv(state->arena, variant == 5 ? str8_lit("scan_filter_spec_sc") : rows8 ? str8_lit("scan_filter_spec8") : str8_lit("scan_filter_spec"));
+      Temp scratch = scratch_begin(0, 0);
+      String8 defines = {0};
+      if (small_module)
+      {
+        defines = push_str8f(scratch.arena, "#define QE_TREE_LEAVES %u\n#define QE_TREE_STRINGS %u\n", leaf_count, (U32)has_strings);
+      }
+      *spirv = qk_library_spirv_defines(state->arena, variant == 6 ? str8_lit("scan_filter_spec_jump") : variant == 5 ? str8_lit("scan_filter_spec_sc") : rows8 ? str8_lit("scan_filter_spec8") : str8_lit("scan_filter_spec"), defines);
+      scratch_end(scratch);
     }
     if (spirv->size == 0)
     {
+      os_mutex_take(state->lock);
+      state->compile_failures += 1;
+      os_mutex_drop(state->lock);
       return 0;
     }
     kernel = gpu_kernel_alloc_from_spirv_spec(name, *spirv, values, ArrayCount(values));
@@ -2053,6 +2132,7 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
     }
     os_mutex_take(state->lock);
     state->kernels_compiled += 1;
+    state->last_spec_module_bytes = spirv->size;
     os_mutex_drop(state->lock);
   }
   if (out_name)
@@ -3035,6 +3115,12 @@ qk_window_flags_kernel(Arena* arena, U32 key_count, U32 partition_count, B32 nar
   String8 source = str8_list_join(arena, &out, 0);
   scratch_end(scratch);
   return qk_kernel_from_source(arena, source, out_name);
+}
+
+internal U64
+qk_last_spec_module_bytes(void)
+{
+  return g_qk_state.last_spec_module_bytes;
 }
 
 internal void

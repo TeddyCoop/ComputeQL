@@ -52,6 +52,14 @@ layout(local_size_x = 256) in;
 #define COLTYPE_DECIMAL   11
 #define COLTYPE_ENUM      12
 
+// tec: QE_SCAN_FILTER_SPEC_SMALL inserts both defines after the version line, so that a module holds only the leaves and the leaf kinds of one tree. the defaults are the full module
+#ifndef QE_TREE_LEAVES
+#define QE_TREE_LEAVES 8
+#endif
+#ifndef QE_TREE_STRINGS
+#define QE_TREE_STRINGS 1
+#endif
+
 #define MAX_STACK 8
 
 layout(std430, binding = 1) readonly buffer NumConstsBuf  { uint num_consts[]; };
@@ -291,6 +299,7 @@ eval_leaf(uint a, uint b, uint c, uint row)
     }
     return false;
   }
+#if QE_TREE_STRINGS
   if (kind == 2u) { return str_eq(slot, row, b, c); }
   if (kind == 3u) { return !str_eq(slot, row, b, c); }
   if (kind == 4u) { return str_contains(slot, row, b, c); }
@@ -298,6 +307,7 @@ eval_leaf(uint a, uint b, uint c, uint row)
   if (kind == 6u) { return str_cmp3(slot, row, b, c) > 0; }
   if (kind == 7u) { return str_cmp3(slot, row, b, c) <= 0; }
   if (kind == 8u) { return str_cmp3(slot, row, b, c) >= 0; }
+#endif
   return kind == 9u;
 }
 
@@ -360,20 +370,34 @@ eval_tree(uint row)
   uint sp = 0u;
   uint skip = 0u;
   step(0u, row, stack_bits, sp, skip);
+#if QE_TREE_LEAVES > 1
   step(1u, row, stack_bits, sp, skip);
   step(2u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 2
   step(3u, row, stack_bits, sp, skip);
   step(4u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 3
   step(5u, row, stack_bits, sp, skip);
   step(6u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 4
   step(7u, row, stack_bits, sp, skip);
   step(8u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 5
   step(9u, row, stack_bits, sp, skip);
   step(10u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 6
   step(11u, row, stack_bits, sp, skip);
   step(12u, row, stack_bits, sp, skip);
+#endif
+#if QE_TREE_LEAVES > 7
   step(13u, row, stack_bits, sp, skip);
   step(14u, row, stack_bits, sp, skip);
+#endif
   return (stack_bits & 1u) != 0u;
 }
 

@@ -51,6 +51,9 @@ struct QK_Name
   char text[48];
 };
 
+// tec: the most leaves the specialized tree modules hold
+#define QK_SPEC_MAX_LEAVES 8
+
 typedef struct QK_State QK_State;
 struct QK_State
 {
@@ -102,6 +105,12 @@ struct QK_State
   B32 filter_spec8_spirv_tried;
   String8 filter_spec_sc_spirv;
   B32 filter_spec_sc_spirv_tried;
+  String8 filter_spec_jump_spirv;
+  B32 filter_spec_jump_spirv_tried;
+  // tec: QE_SCAN_FILTER_SPEC_SMALL, indexed by module (variant 1, 5, 6), leaf count - 1 and whether a leaf reads a string
+  String8 filter_spec_small_spirv[3][QK_SPEC_MAX_LEAVES][2];
+  B32 filter_spec_small_spirv_tried[3][QK_SPEC_MAX_LEAVES][2];
+  U64 last_spec_module_bytes;
   U64 collisions_avoided;
   U64 spec_requests;
   U64 kernels_requested;
@@ -199,6 +208,8 @@ struct QK_FusedAgg
 
 internal void qk_init(void);
 internal String8 qk_library_spirv(Arena* arena, String8 name);
+// tec: shaders/<name>.comp with `defines` inserted after its first line, the version line
+internal String8 qk_library_spirv_defines(Arena* arena, String8 name, String8 defines);
 internal String8 qk_kernel_name(U64 key, U64 check);
 internal B32 qk_enabled(U64 row_count);
 internal B32 qk_compiler_available(void);
@@ -236,7 +247,11 @@ internal U64 qk_routed_deferrals(void);
 internal void qk_last_sizes(U64* out_source_bytes, U64* out_spirv_bytes);
 internal U64 qk_spec_request_count(void);
 internal U64 qk_count_spec_request_count(void);
+// tec: the SPIR-V size of the module of the last pipeline qk_filter_spec_kernel built
+internal U64 qk_last_spec_module_bytes(void);
 // tec: QE_SCAN_FILTER_SPEC, an AND/OR tree of up to 8 numeric or string comparisons on one precompiled module, scan_filter_spec.comp, the tree is specialization constants. returns 0 when the program is not such a tree. variant 5 is scan_filter_spec.comp with the short circuit of the operators. variant 2 is scan_filter_spec8.comp, which takes 8 rows per thread
+// variant 6 is scan_filter_spec_jump.comp, the short circuit of variant 5 as jump targets, with every leaf written once
+// QE_SCAN_FILTER_SPEC_SMALL:1 builds variants 1, 5 and 6 with only the leaf count of the tree, and without the string comparisons when no leaf needs them
 internal GPU_Kernel* qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name);
 internal GPU_Kernel* qk_fused_count_spec_kernel(U32 leaf_count, U32* slots, U32* types, U32* ops, String8* out_name);
 internal void qk_stats(U64* out_requested, U64* out_compiled, U64* out_failures, U64* out_compile_microseconds);

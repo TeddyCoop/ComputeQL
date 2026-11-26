@@ -413,6 +413,8 @@ global B32 g_pc_treespec = 0;
 // tec: --specvariant=5 runs --treespec on scan_filter_spec.comp with the short circuit of the operators (QE_SCAN_FILTER_SPEC:5)
 // tec: --specvariant=2, 3 or 4 runs --treespec on scan_filter_spec8.comp (QE_SCAN_FILTER_SPEC:2, 3 with the early exit, 4 with the hybrid evaluation of conjunctions), the same tree on the 8 rows per thread layout of scan_simple
 global U64 g_pc_spec_variant = 1;
+// tec: --specvariant=6 runs --treespec on scan_filter_spec_jump.comp, the short circuit as jump targets (QE_SCAN_FILTER_SPEC:6)
+// tec: --setting=QE_SCAN_FILTER_SPEC_SMALL:1 runs variants 1, 5 and 6 on a module per leaf count, the last columns of the --treespec table give the module and what its first use cost
 global F64 g_pc_sweep_target[PC_SWEEP_STEPS] = { 0.001, 0.01, 0.05, 0.1, 0.25, 0.5 };
 // tec: the selectivity of one comparison that makes k independent comparisons joined by AND pass the target together (the k-th root of the target), and for the OR of two, half of it
 global F64 g_pc_sweep_and2[PC_SWEEP_STEPS] = { 0.0316, 0.1, 0.2236, 0.3162, 0.5, 0.7071 };
@@ -627,7 +629,7 @@ pc_run_sweep(Arena* arena, CQL_Database* database, PC_Table* data, Bench_Report*
     if (g_pc_treespec)
     {
       settings_load_from_string(str8_lit("QE_SCAN_SIMPLE_KERNEL:0"));
-      settings_load_from_string(g_pc_spec_variant == 5 ? str8_lit("QE_SCAN_FILTER_SPEC:5") : g_pc_spec_variant == 4 ? str8_lit("QE_SCAN_FILTER_SPEC:4") : g_pc_spec_variant == 3 ? str8_lit("QE_SCAN_FILTER_SPEC:3") : (g_pc_spec_variant == 2 ? str8_lit("QE_SCAN_FILTER_SPEC:2") : str8_lit("QE_SCAN_FILTER_SPEC:1")));
+      settings_load_from_string(g_pc_spec_variant == 6 ? str8_lit("QE_SCAN_FILTER_SPEC:6") : g_pc_spec_variant == 5 ? str8_lit("QE_SCAN_FILTER_SPEC:5") : g_pc_spec_variant == 4 ? str8_lit("QE_SCAN_FILTER_SPEC:4") : g_pc_spec_variant == 3 ? str8_lit("QE_SCAN_FILTER_SPEC:3") : (g_pc_spec_variant == 2 ? str8_lit("QE_SCAN_FILTER_SPEC:2") : str8_lit("QE_SCAN_FILTER_SPEC:1")));
       for (U32 step = 0; step < shape->where_count; step++)
       {
         U64 rows = 0, checksum = 0;
@@ -1169,6 +1171,11 @@ entry_point(CmdLine* cmdline)
     bench_report_cellf(report, "generated (ms)");
     bench_report_cellf(report, "spec first run (ms)");
     bench_report_cellf(report, "spec steady (ms)");
+    bench_report_cellf(report, "comparisons");
+    bench_report_cellf(report, "module spirv (bytes)");
+    bench_report_cellf(report, "pipelines created");
+    bench_report_cellf(report, "pipeline creation (ms)");
+    bench_report_cellf(report, "shaderc (ms)");
     bench_report_table_header_end(report);
     Bench_Rng rng3 = { seed };
     for (U64 s3 = 0; s3 < shape_count; s3++)
@@ -1187,8 +1194,24 @@ entry_point(CmdLine* cmdline)
       F64 gen3 = pc_steady(database, sql3, &s_rows, &s_checksum);
       settings_load_from_string(str8_lit("QE_PERQUERY_KERNELS:0"));
       settings_load_from_string(str8_lit("QE_SCAN_SIMPLE_KERNEL:0"));
-      settings_load_from_string(g_pc_spec_variant == 5 ? str8_lit("QE_SCAN_FILTER_SPEC:5") : g_pc_spec_variant == 4 ? str8_lit("QE_SCAN_FILTER_SPEC:4") : g_pc_spec_variant == 3 ? str8_lit("QE_SCAN_FILTER_SPEC:3") : (g_pc_spec_variant == 2 ? str8_lit("QE_SCAN_FILTER_SPEC:2") : str8_lit("QE_SCAN_FILTER_SPEC:1")));
+      settings_load_from_string(g_pc_spec_variant == 6 ? str8_lit("QE_SCAN_FILTER_SPEC:6") : g_pc_spec_variant == 5 ? str8_lit("QE_SCAN_FILTER_SPEC:5") : g_pc_spec_variant == 4 ? str8_lit("QE_SCAN_FILTER_SPEC:4") : g_pc_spec_variant == 3 ? str8_lit("QE_SCAN_FILTER_SPEC:3") : (g_pc_spec_variant == 2 ? str8_lit("QE_SCAN_FILTER_SPEC:2") : str8_lit("QE_SCAN_FILTER_SPEC:1")));
+      U64 requested3 = 0, compiled3 = 0, failed3 = 0, shaderc_before3 = 0, shaderc_after3 = 0;
+      qk_stats(&requested3, &compiled3, &failed3, &shaderc_before3);
+      U64 failed_before3 = failed3;
+      U64 pipeline_us_before3 = g_vulkan_state->pipeline_create_us;
+      U64 pipeline_count_before3 = g_vulkan_state->pipeline_create_count;
       F64 first3 = pc_run_once(database, sql3, &s_rows, &s_checksum);
+      qk_stats(&requested3, &compiled3, &failed3, &shaderc_after3);
+      F64 shaderc3 = (F64)(shaderc_after3 - shaderc_before3) / 1000.0;
+      F64 pipeline3 = (F64)(g_vulkan_state->pipeline_create_us - pipeline_us_before3) / 1000.0;
+      U64 pipelines3 = g_vulkan_state->pipeline_create_count - pipeline_count_before3;
+      U64 module_bytes3 = pipelines3 > 0 ? qk_last_spec_module_bytes() : 0;
+      if (failed3 != failed_before3)
+      {
+        // tec: a module that does not build leaves the shape on the interpreter, which would agree and be timed as the module
+        failures += 1;
+        printf("treespec shape %llu: the specialized module failed to build\n", s3);
+      }
       F64 spec3 = pc_steady(database, sql3, &s_rows, &s_checksum);
       settings_load_from_string(str8_lit("QE_SCAN_FILTER_SPEC:0"));
       if (s_rows != i_rows || s_checksum != i_checksum)
@@ -1196,7 +1219,7 @@ entry_point(CmdLine* cmdline)
         failures += 1;
         printf("treespec shape %llu DISAGREES: interpreter %llu rows checksum %llx, spec %llu rows checksum %llx\n", s3, i_rows, i_checksum, s_rows, s_checksum);
       }
-      printf("treespec shape %2llu  interpreter %8.3f  precompiled %8.3f  generated %8.3f  spec first %8.3f  spec steady %8.3f ms\n", s3, interp3, pre3, gen3, first3, spec3);
+      printf("treespec shape %2llu  interpreter %8.3f  precompiled %8.3f  generated %8.3f  spec first %8.3f  spec steady %8.3f ms  module %7llu bytes  pipeline creation %8.3f ms (%llu)  shaderc %8.3f ms\n", s3, interp3, pre3, gen3, first3, spec3, module_bytes3, pipeline3, pipelines3, shaderc3);
       fflush(stdout);
       bench_report_row_begin(report);
       bench_report_cellf(report, "%llu", s3);
@@ -1205,6 +1228,11 @@ entry_point(CmdLine* cmdline)
       bench_report_cellf(report, "%.3f", gen3);
       bench_report_cellf(report, "%.3f", first3);
       bench_report_cellf(report, "%.3f", spec3);
+      bench_report_cellf(report, "%u", shape3.leaf_count);
+      bench_report_cellf(report, "%llu", module_bytes3);
+      bench_report_cellf(report, "%llu", pipelines3);
+      bench_report_cellf(report, "%.3f", pipeline3);
+      bench_report_cellf(report, "%.3f", shaderc3);
       bench_report_row_end(report);
     }
   }
