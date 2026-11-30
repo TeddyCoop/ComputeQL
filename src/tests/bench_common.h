@@ -501,6 +501,23 @@ bench_run_cql_query(CQL_Database* database, String8 sql_text, U64* out_row_count
 // for compute_ql, clear_resident empties the chunks resident in VRAM first, so the run pays the copy as well as the generation
 // of the kernel and the creation of its pipeline when the process has not seen the query shape before
 
+// tec: the cold-path counters at one moment, or the difference of two moments
+typedef struct Bench_ColdSplit Bench_ColdSplit;
+struct Bench_ColdSplit
+{
+  F64 statistics_ms;
+  F64 conversion_ms;
+  F64 alloc_ms;
+  F64 host_copy_ms;
+  F64 import_ms;
+  F64 copy_wait_ms;
+  F64 shaderc_ms;
+  F64 pipeline_ms;
+};
+  
+internal Bench_ColdSplit bench_cold_split_now(void);
+internal Bench_ColdSplit bench_cold_split_since(Bench_ColdSplit before);
+  
 typedef struct Bench_ColdRun Bench_ColdRun;
 struct Bench_ColdRun
 {
@@ -511,6 +528,7 @@ struct Bench_ColdRun
   U64 row_count;
   U64 checksum;
   U64 copied_bytes;
+  Bench_ColdSplit split;
 };
 
 // tec: forgets which column data is on the device, so the next query uploads what it reads again. covers whole column buffers, string buffers and the dense aggregate copies
@@ -537,6 +555,41 @@ bench_drop_device_copies(CQL_Database* database)
   }
 }
 
+internal Bench_ColdSplit
+bench_cold_split_now(void)
+{
+  Bench_ColdSplit split = {0};
+  U64 requested = 0;
+  U64 compiled = 0;
+  U64 failed = 0;
+  U64 shaderc_us = 0;
+  qk_stats(&requested, &compiled, &failed, &shaderc_us);
+  split.statistics_ms = (F64)g_cql_statistics_us / 1000.0;
+  split.conversion_ms = (F64)g_cql_conversion_us / 1000.0;
+  split.alloc_ms = (F64)g_gpu_upload_times.alloc_us / 1000.0;
+  split.host_copy_ms = (F64)g_gpu_upload_times.host_copy_us / 1000.0;
+  split.import_ms = (F64)g_gpu_upload_times.import_us / 1000.0;
+  split.copy_wait_ms = (F64)g_gpu_upload_times.copy_wait_us / 1000.0;
+  split.shaderc_ms = (F64)shaderc_us / 1000.0;
+  split.pipeline_ms = (F64)g_vulkan_state->pipeline_create_us / 1000.0;
+  return split;
+}
+  
+internal Bench_ColdSplit
+bench_cold_split_since(Bench_ColdSplit before)
+{
+  Bench_ColdSplit split = bench_cold_split_now();
+  split.statistics_ms -= before.statistics_ms;
+  split.conversion_ms -= before.conversion_ms;
+  split.alloc_ms -= before.alloc_ms;
+  split.host_copy_ms -= before.host_copy_ms;
+  split.import_ms -= before.import_ms;
+  split.copy_wait_ms -= before.copy_wait_ms;
+  split.shaderc_ms -= before.shaderc_ms;
+  split.pipeline_ms -= before.pipeline_ms;
+  return split;
+}
+  
 internal Bench_ColdRun
 bench_cql_cold_run(CQL_Database* database, String8 sql_text, B32 clear_resident)
 {
@@ -549,7 +602,8 @@ bench_cql_cold_run(CQL_Database* database, String8 sql_text, B32 clear_resident)
   QE_ResidentStats before = qe_resident_stats();
   Temp scratch = scratch_begin(0, 0);
   Arena* arena = scratch.arena;
-
+  Bench_ColdSplit split_before = bench_cold_split_now();
+  
   U64 t0 = os_now_microseconds();
   SQL_TokenizeResult tok = sql_tokenize_from_text(arena, sql_text);
   SQL_Node* ast = sql_parse(arena, tok.tokens, tok.count, sql_text);
@@ -568,7 +622,8 @@ bench_cql_cold_run(CQL_Database* database, String8 sql_text, B32 clear_resident)
   out.fetch_ms = (F64)(t3 - t2) / 1000.0;
   out.total_ms = (F64)(t3 - t0) / 1000.0;
   out.copied_bytes = qe_resident_stats().miss_bytes - before.miss_bytes;
-  scratch_end(scratch);
+  out.split = bench_cold_split_since(split_before);
+scratch_end(scratch);
   return out;
 }
 
@@ -584,6 +639,9 @@ bench_print_cold_pair(String8 label, Bench_ColdRun* cql, Bench_ColdRun* duckdb)
     printf(", duckdb total %.3f ms (prep %.3f exec %.3f fetch %.3f)", duckdb->total_ms, duckdb->prepare_ms, duckdb->execute_ms, duckdb->fetch_ms);
   }
   printf("\n");
+  Bench_ColdSplit* split = &cql->split;
+  printf("cold split, %.*s: statistics %.3f ms, conversion %.3f ms, allocation %.3f ms, host copy %.3f ms, import %.3f ms, copy wait %.3f ms, shaderc %.3f ms, pipeline %.3f ms\n",
+         str8_varg(label), split->statistics_ms, split->conversion_ms, split->alloc_ms, split->host_copy_ms, split->import_ms, split->copy_wait_ms, split->shaderc_ms, split->pipeline_ms);
 }
 
 //~ tec: sqlite query runner

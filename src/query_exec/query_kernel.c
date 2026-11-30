@@ -1,3 +1,5 @@
+#include "third_party/blake2/blake2b-ref.c"
+
 // tec: GLSL helpers for the string and fuzzy operators, copies of the functions in scan_filter.comp. keep them in step with it
 global char* qk_glsl_read_col_byte =
   "uint\n"
@@ -194,24 +196,18 @@ global char* qk_glsl_edit_distance =
   ;
 
 
-// tec: the second hash of a source, FNV-1a with the length folded in. the first one (u64_hash_from_str8) is a multiply by 33 and add, which is easy to collide
-internal U64
-qk_check_hash(String8 source)
+// tec: 128 bits of BLAKE2b, the short hash in front of it (u64_hash_from_str8) is easy to collide
+internal QK_Digest
+qk_digest(String8 source)
 {
-  U64 hash = 0xcbf29ce484222325ull;
-  for (U64 i = 0; i < source.size; i++)
-  {
-    hash ^= source.str[i];
-    hash *= 0x100000001b3ull;
-  }
-  hash ^= source.size;
-  hash *= 0x100000001b3ull;
-  return hash;
+  QK_Digest digest = {0};
+  blake2b(digest.v, sizeof(digest.v), source.str, source.size, 0, 0);
+  return digest;
 }
 
-// tec: a kernel is named by two hashes of its source. QE_TEST_KEY_BITS cuts the first so that tests can make sources collide
+// tec: a kernel is named by a short hash and a digest of its source. QE_TEST_KEY_BITS cuts the short hash so that tests can make sources collide
 internal U64
-qk_source_key(String8 source, U64* out_check)
+qk_source_key(String8 source, QK_Digest* out_check)
 {
   U64 key = u64_hash_from_str8(source);
   U64 bits = settings_u64(str8_lit("QE_TEST_KEY_BITS"), 0);
@@ -219,7 +215,12 @@ qk_source_key(String8 source, U64* out_check)
   {
     key &= (1ull << bits) - 1;
   }
-  *out_check = (settings_u64(str8_lit("QE_COLLISION_CHECK"), 1) != 0) ? qk_check_hash(source) : 0;
+  QK_Digest check = {0};
+  if (settings_u64(str8_lit("QE_COLLISION_CHECK"), 1) != 0)
+  {
+    check = qk_digest(source);
+  }
+  *out_check = check;
   return key;
 }
 
@@ -236,10 +237,8 @@ qk_test_fail_due(char* setting, U64* counter)
   return (*counter % every) == 0;
 }
 
-internal String8 qk_kernel_name_locked(U64 key, U64 check);
-
 internal String8
-qk_kernel_name(U64 key, U64 check)
+qk_kernel_name(U64 key, QK_Digest check)
 {
   QK_State* state = &g_qk_state;
   os_mutex_take(state->lock);
@@ -249,12 +248,12 @@ qk_kernel_name(U64 key, U64 check)
 }
 
 internal String8
-qk_kernel_name_locked(U64 key, U64 check)
+qk_kernel_name_locked(U64 key, QK_Digest check)
 {
   QK_State* state = &g_qk_state;
   for (U32 i = 0; i < state->name_count; i++)
   {
-    if (state->names[i].key == key && state->names[i].check == check)
+    if (state->names[i].key == key && state->names[i].check.v[0] == check.v[0] && state->names[i].check.v[1] == check.v[1])
     {
       return str8_cstring(state->names[i].text);
     }
@@ -271,7 +270,7 @@ qk_kernel_name_locked(U64 key, U64 check)
   }
   state->names[slot].key = key;
   state->names[slot].check = check;
-  snprintf(state->names[slot].text, sizeof(state->names[slot].text), "qk_scan_%016llx%016llx", key, check);
+  snprintf(state->names[slot].text, sizeof(state->names[slot].text), "qk_scan_%016llx%016llx%016llx", key, check.v[0], check.v[1]);
   return str8_cstring(state->names[slot].text);
 }
 
@@ -359,18 +358,63 @@ qk_compiler_available(void)
     state->library_loaded = 0;
     return 0;
   }
-  state->options_set_optimization(state->options, shaderc_optimization_level_performance);
-  state->options_set_target_env(state->options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_0);
+  state->options_set_optimization(state->options, QK_SHADERC_OPTIMIZATION);
+  state->options_set_target_env(state->options, QK_SHADERC_TARGET_ENV, QK_SHADERC_ENV_VERSION);
+  state->toolchain_known = qk_toolchain_digest(state->library, state->toolchain_digest);
+  if (!state->toolchain_known)
+  {
+    log_error("per query kernels: shaderc_shared.dll could not be read, compiled SPIR-V is not cached on disk");
+  }
   return 1;
 }
 
-// tec: compiled SPIR-V is kept in shaders/cache/<hash of the source>.spv, so a source that was built before is not built again after a restart
+// tec: compiled SPIR-V is kept in shaders/cache/<digest>.spv, so a source that was built before is not built again after a restart.
+// the digest covers the compiler library, the compile options and the source
 internal String8
 qk_spirv_cache_path(Arena* arena, String8 source)
 {
-  U64 key = u64_hash_from_str8(source) ^ 0x5bd1e9955bd1e995ull;
-  U64 check = qk_check_hash(source);
-  return push_str8f(arena, "%.*s/shaders/cache/%016llx%016llx.spv", str8_varg(os_get_process_info()->binary_path), key, check);
+  QK_State* state = &g_qk_state;
+  U32 options[4] = {shaderc_compute_shader, QK_SHADERC_OPTIMIZATION, QK_SHADERC_TARGET_ENV, QK_SHADERC_ENV_VERSION};
+  U8 digest[QK_CACHE_DIGEST_SIZE] = {0};
+  blake2b_state hash;
+  blake2b_init(&hash, sizeof(digest));
+  blake2b_update(&hash, state->toolchain_digest, sizeof(state->toolchain_digest));
+  blake2b_update(&hash, options, sizeof(options));
+  blake2b_update(&hash, source.str, source.size);
+  blake2b_final(&hash, digest, sizeof(digest));
+
+  char hex[QK_CACHE_DIGEST_SIZE * 2 + 1] = {0};
+  for (U32 i = 0; i < QK_CACHE_DIGEST_SIZE; i++)
+  {
+    snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  }
+  return push_str8f(arena, "%.*s/shaders/cache/%s.spv", str8_varg(os_get_process_info()->binary_path), hex);
+}
+
+// tec: shaderc has no call that returns its own version, the bytes of the library stand for it
+internal B32
+qk_toolchain_digest(OS_Handle library, U8* out_digest)
+{
+  B32 result = 0;
+  Temp scratch = scratch_begin(0, 0);
+  String8 path = os_library_path(scratch.arena, library);
+  if (path.size > 0 && os_file_path_exists(path))
+  {
+    OS_Handle file = os_file_open(OS_AccessFlag_Read, path);
+    U64 file_size = os_properties_from_file(file).size;
+    if (file_size > 0)
+    {
+      String8 bytes = os_string_from_file_range(scratch.arena, file, r1u64(0, file_size));
+      if (bytes.size == file_size)
+      {
+        blake2b(out_digest, QK_CACHE_DIGEST_SIZE, bytes.str, bytes.size, 0, 0);
+        result = 1;
+      }
+    }
+    os_file_close(file);
+  }
+  scratch_end(scratch);
+  return result;
 }
 
 internal String8
@@ -392,7 +436,7 @@ qk_spirv_compile(Arena* arena, String8 source)
     os_write_data_to_file_path(dump_path, source);
     scratch_end(dump_scratch);
   }
-  B32 use_disk_cache = settings_u64(str8_lit("QE_SPIRV_DISK_CACHE"), 1) != 0;
+  B32 use_disk_cache = state->toolchain_known && settings_u64(str8_lit("QE_SPIRV_DISK_CACHE"), 1) != 0;
   Temp scratch = scratch_begin(&arena, 1);
   String8 cache_path = use_disk_cache ? qk_spirv_cache_path(scratch.arena, source) : str8_zero();
   if (use_disk_cache && os_file_path_exists(cache_path))
@@ -850,15 +894,12 @@ qk_emit_simple_epilogue(Arena* arena, String8List* out)
                   "  barrier();\n"
                   "  uint capacity = out_indices.length() / 2u;\n"
                   "  uint pos = s_match_base + local_position;\n"
-                  "  while (live != 0u)\n"
+                  "  while (live != 0u && pos < capacity)\n"
                   "  {\n"
                   "    uint k = uint(findLSB(live));\n"
                   "    live &= live - 1u;\n"
-                  "    if (pos < capacity)\n"
-                  "    {\n"
-                  "      out_indices[pos * 2u + 0u] = first_row + k;\n"
-                  "      out_indices[pos * 2u + 1u] = 0u;\n"
-                  "    }\n"
+                  "    out_indices[pos * 2u + 0u] = first_row + k;\n"
+                  "    out_indices[pos * 2u + 1u] = 0u;\n"
                   "    pos++;\n"
                   "  }\n"
                   "}\n");
@@ -1691,9 +1732,9 @@ internal GPU_Kernel*
 qk_kernel_from_source(Arena* arena, String8 source, String8* out_name)
 {
   QK_State* state = &g_qk_state;
-  U64 check = 0;
+  QK_Digest check = {0};
   U64 source_key = qk_source_key(source, &check);
-  U64 key = source_key ^ (check * 0x9e3779b97f4a7c15ull);
+  U64 key = source_key ^ (check.v[0] * 0x9e3779b97f4a7c15ull) ^ check.v[1];
   os_mutex_take(state->lock);
   for (U32 i = 0; i < state->failed_key_count; i++)
   {
@@ -1818,7 +1859,7 @@ qk_spec_kernel(Arena* arena, U32* words, String8* out_name)
   }
   String8 bytes = str8((U8*)values, sizeof(values));
   U64 key = u64_hash_from_str8(bytes) ^ 0x7e5ca1ed5ca1ab1eull;
-  U64 check = qk_check_hash(bytes);
+  QK_Digest check = qk_digest(bytes);
   String8 name = qk_kernel_name(key, check);
   GPU_Kernel* kernel = gpu_kernel_alloc_from_spirv_spec(name, str8_zero(), values, ArrayCount(values));
   if (!kernel)
@@ -1878,7 +1919,7 @@ qk_fused_count_spec_kernel(U32 leaf_count, U32* slots, U32* types, U32* ops, Str
   }
   String8 bytes = str8((U8*)values, sizeof(values));
   U64 key = u64_hash_from_str8(bytes) ^ 0x0c0a7c0a7c0a7c0aull;
-  U64 check = qk_check_hash(bytes);
+  QK_Digest check = qk_digest(bytes);
   String8 name = qk_kernel_name(key, check);
   GPU_Kernel* kernel = gpu_kernel_alloc_from_spirv_spec(name, str8_zero(), values, ArrayCount(values));
   if (!kernel)
@@ -2085,7 +2126,7 @@ qk_filter_spec_kernel(U32* words, U32 word_count, U32 variant, String8* out_name
   {
     key ^= 0x00000000a5a5a5a0ull;
   }
-  U64 check = qk_check_hash(bytes);
+  QK_Digest check = qk_digest(bytes);
   String8 name = qk_kernel_name(key, check);
   GPU_Kernel* kernel = gpu_kernel_alloc_from_spirv_spec(name, str8_zero(), values, ArrayCount(values));
   if (!kernel)

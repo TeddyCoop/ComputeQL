@@ -16,12 +16,12 @@
 //   QE_ROUTE_CONJUNCTIONS:1     a conjunction of plain comparisons runs on the precompiled path the first time its shape is seen and gets a generated kernel from the second execution on
 //   QE_GEN_FIXED_WIDTH:1        the generated numeric AND kernel gets the column width, type flags and bias of every comparison as constants of its source (a column encoded differently gets another kernel)
 //   QE_SCAN_SPEC:1              numeric AND scans use one precompiled module, scan_spec.comp, with the comparisons given as specialization constants when the pipeline is built, and no per query GLSL
-//   QE_COLLISION_CHECK:0        a kernel is identified by the 64 bit hash of its source alone (the default adds a second hash of a different kind and the length, and the name carries both)
+//   QE_COLLISION_CHECK:0        a kernel is identified by the 64 bit hash of its source alone (the default adds a 128 bit BLAKE2b digest, and the name carries both)
 //
 // settings that exist for tests only:
 //   QE_TEST_FAIL_SHADERC:N      every Nth generated source fails to compile (1 is every one), the query falls back to the precompiled path
 //   QE_TEST_FAIL_PIPELINE:N     every Nth pipeline of a generated kernel fails to build
-//   QE_TEST_KEY_BITS:B          the first hash of a generated source is cut to its low B bits, so that distinct sources collide
+//   QE_TEST_KEY_BITS:B          the short hash of a generated source is cut to its low B bits, so that distinct sources collide
 
 #define QK_FAILED_KEY_CAP 64
 #define QK_MAX_STACK 64
@@ -41,14 +41,26 @@ typedef shaderc_compilation_status QK_ResultStatusProc(void* result);
 typedef const char* QK_ResultMessageProc(void* result);
 
 #define QK_NAME_CAP 256
+#define QK_CACHE_DIGEST_SIZE 32
+
+// tec: the compile options, they are part of the SPIR-V cache key
+#define QK_SHADERC_OPTIMIZATION shaderc_optimization_level_performance
+#define QK_SHADERC_TARGET_ENV shaderc_target_env_vulkan
+#define QK_SHADERC_ENV_VERSION shaderc_env_version_vulkan_1_0
+
+typedef struct QK_Digest QK_Digest;
+struct QK_Digest
+{
+  U64 v[2];
+};
 
 // tec: kernel names are handed to the GPU kernel log, which keeps the pointer, so they live in a table that is never freed
 typedef struct QK_Name QK_Name;
 struct QK_Name
 {
   U64 key;
-  U64 check;
-  char text[48];
+  QK_Digest check;
+  char text[64];
 };
 
 // tec: the most leaves the specialized tree modules hold
@@ -63,6 +75,8 @@ struct QK_State
   OS_Handle library;
   void* compiler;
   void* options;
+  U8 toolchain_digest[QK_CACHE_DIGEST_SIZE];
+  B32 toolchain_known;
 
   QK_CompilerInitProc* compiler_init;
   QK_CompilerReleaseProc* compiler_release;
@@ -210,7 +224,12 @@ internal void qk_init(void);
 internal String8 qk_library_spirv(Arena* arena, String8 name);
 // tec: shaders/<name>.comp with `defines` inserted after its first line, the version line
 internal String8 qk_library_spirv_defines(Arena* arena, String8 name, String8 defines);
-internal String8 qk_kernel_name(U64 key, U64 check);
+internal QK_Digest qk_digest(String8 source);
+internal U64 qk_source_key(String8 source, QK_Digest* out_check);
+internal String8 qk_kernel_name(U64 key, QK_Digest check);
+internal String8 qk_kernel_name_locked(U64 key, QK_Digest check);
+internal String8 qk_spirv_cache_path(Arena* arena, String8 source);
+internal B32 qk_toolchain_digest(OS_Handle library, U8* out_digest);
 internal B32 qk_enabled(U64 row_count);
 internal B32 qk_compiler_available(void);
 internal B32 qk_scan_source_build(Arena* arena, QE_BytecodeProgram* prog, QK_HybridInfo* hybrid, QK_FusedAgg* fuse, String8* out_source);

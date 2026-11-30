@@ -473,6 +473,7 @@ cql_column_ensure_stats(CQL_Column* column)
     return;
   }
   
+  U64 statistics_start = os_now_microseconds();
   CQL_ColumnStats* stats = &column->stats;
   MemoryZeroStruct(stats);
   stats->row_count = column->row_count;
@@ -648,7 +649,8 @@ cql_column_ensure_stats(CQL_Column* column)
   
   stats->is_computed = 1;
   stats->computed_generation = column->write_generation;
-  
+  g_cql_statistics_us += os_now_microseconds() - statistics_start;
+
   ProfEnd();
 }
 

@@ -92,6 +92,18 @@ struct GPU_StreamStats
   B32 separate_copy_queue;
 };
 
+// tec: running totals of the host time spent getting data to the device, in microseconds
+typedef struct GPU_UploadTimes GPU_UploadTimes;
+struct GPU_UploadTimes
+{
+  U64 alloc_us;
+  U64 host_copy_us;
+  U64 import_us;
+  // tec: waiting for copy commands. streamed copies are only waited for on their own with QE_TIME_COPIES:1, otherwise their time is inside the kernel waits
+  U64 copy_wait_us;
+};
+global GPU_UploadTimes g_gpu_upload_times = {0};
+  
 internal void gpu_init(void);
 internal void gpu_release(void);
 internal void gpu_wait(void);

@@ -1,5 +1,5 @@
 // compute_ql: GPU time per kernel for a set of queries, from the opt-in timestamps of each dispatch (g_gpu_kernel_profile). each query runs once to warm up and once timed;
-// the kernels are listed by the time they took in that run. --rows=N sets the pq and fact table size
+// the kernels are listed by the time they took in that run. --rows=N sets the pq and fact table size, --query=SQL profiles that query alone, --setting=KEY:VALUE sets an engine setting
 #define BUILD_ENTRY_DEFINING_UNIT 1
 #define BUILD_CONSOLE_INTERFACE 1
 #define PROFILE_CUSTOM 1
@@ -192,6 +192,11 @@ pr_run(CQL_Database* database, char* sql)
     U64 row_count = 0;
     bench_cql_consume_result(&result, select_node, &row_count);
     U64 elapsed = os_now_microseconds() - start;
+    // tec: the first cell, so a count can be checked
+    if (pass == 1 && result.is_materialized && result.materialized.column_count == 1 && row_count == 1)
+    {
+      printf("first cell %.0f\n", result.materialized.columns[0].numeric_values[0]);
+    }
     cql_database_release_temp_tables_from(database, temp_mark);
     scratch_end(scratch);
     if (pass == 1)
@@ -230,6 +235,11 @@ entry_point(CmdLine* cmdline)
     settings_load_from_string(str8_cstring(setting));
   }
   settings_load_from_string(str8_lit("QE_FUSE_AGGREGATE:0"));
+  String8List setting_list = cmd_line_strings(cmdline, str8_lit("setting"));
+  for (String8Node* setting_node = setting_list.first; setting_node; setting_node = setting_node->next)
+  {
+    settings_load_from_string(setting_node->string);
+  }
   cql_init();
   gpu_init();
   qk_init();
@@ -260,7 +270,13 @@ entry_point(CmdLine* cmdline)
     "SELECT fact.v, dim.a FROM fact JOIN dim ON fact.k = dim.k WHERE dim.g < 3;",
     "SELECT dim.a, COUNT(*) FROM fact JOIN dim ON fact.k = dim.k GROUP BY dim.a;",
   };
-  for (U32 i = 0; i < ArrayCount(queries); i++)
+  String8 single = cmd_line_string(cmdline, str8_lit("query"));
+  if (single.size > 0)
+  {
+    String8 copy = push_str8_copy(arena, single);
+    pr_run(database, (char*)copy.str);
+  }
+  for (U32 i = 0; i < ArrayCount(queries) && single.size == 0; i++)
   {
     pr_run(database, queries[i]);
   }

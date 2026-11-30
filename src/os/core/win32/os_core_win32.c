@@ -1375,6 +1375,22 @@ os_library_load_proc(OS_Handle lib, String8 name)
   return result;
 }
 
+internal String8
+os_library_path(Arena *arena, OS_Handle lib)
+{
+  String8 result = {0};
+  Temp scratch = scratch_begin(&arena, 1);
+  U32 capacity = 32768;
+  U16 *buffer = push_array_no_zero(scratch.arena, U16, capacity);
+  DWORD length = GetModuleFileNameW((HMODULE)lib.u64[0], (WCHAR*)buffer, capacity);
+  if (length > 0 && length < capacity)
+  {
+    result = str8_from_16(arena, str16(buffer, length));
+  }
+  scratch_end(scratch);
+  return result;
+}
+
 internal void
 os_library_close(OS_Handle lib)
 {

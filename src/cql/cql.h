@@ -421,6 +421,11 @@ struct CQL_State
 };
 
 global CQL_State* g_cql_state = 0;
+  
+// tec: running totals of the host work a first execution does on column data, in microseconds.
+// statistics reads values to decide how a column is used, conversion rewrites them in another form
+global U64 g_cql_statistics_us = 0;
+global U64 g_cql_conversion_us = 0;
 
 internal void cql_init(void);
 internal void cql_add_database(CQL_Database* database);

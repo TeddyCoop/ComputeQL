@@ -1513,6 +1513,7 @@ qe_column_is_sequence(CQL_Column* column)
     }
   }
   
+  U64 statistics_start = os_now_microseconds();
   U32* values = (U32*)column->data;
   B32 is_sequence = column->row_count > 0;
   if (is_sequence)
@@ -1547,6 +1548,7 @@ qe_column_is_sequence(CQL_Column* column)
   entry->column_uid = column->uid;
   entry->generation = column->write_generation;
   entry->is_sequence = is_sequence;
+  g_cql_statistics_us += os_now_microseconds() - statistics_start;
   return is_sequence;
 }
 
@@ -1646,6 +1648,7 @@ internal void
 qe_encode_chunk(CQL_Column* column, QE_ColumnEncoding encoding, U64 start, U64 rows, U8* destination)
 {
   ProfBeginFunction();
+  U64 conversion_start = os_now_microseconds();
   TP_Context* pool = app_thread_pool();
   TP_Arena* pool_arena = app_thread_pool_arena();
   Temp scratch = scratch_begin(0, 0);
@@ -1668,6 +1671,7 @@ qe_encode_chunk(CQL_Column* column, QE_ColumnEncoding encoding, U64 start, U64 r
   {
     destination[byte] = 0;
   }
+  g_cql_conversion_us += os_now_microseconds() - conversion_start;
   ProfEnd();
 }
 
@@ -2890,6 +2894,10 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
   // tec: only worth a background thread + two extra arenas when there's a next chunk to hide IO for the common single-chunk case
   QE_PrefetchCtx* prefetch = (!streamed && chunk_count > 1) ? qe_prefetch_start(arena, prog) : 0;
   
+  // tec: a count only scan keeps no row numbers, its output buffer holds one row and is never read
+  B32 count_chunks = !streamed && count_only && !prog->has_score_output;
+  U64 counted_rows = 0;
+  
   for (U64 chunk_index = 0; !streamed && chunk_index < chunk_count; chunk_index++)
   {
     Temp fallback_arena = {0};
@@ -3089,7 +3097,14 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
     {
       output_cap_rows = Min(chunk_rows, expected_rows + expected_rows / 8 + 1024);
     }
-    GPU_Buffer* output_buffer = gpu_buffer_alloc_pooled(str8_lit("scan_filter_output"), output_cap_rows * 2 * sizeof(U32), GPU_BufferFlag_Read, 0);
+    String8 output_key = str8_lit("scan_filter_output");
+    if (count_chunks)
+    {
+      // tec: a pooled buffer keeps the size it was first given under its name, so the one row buffer has its own
+      output_key = str8_lit("scan_filter_output_count");
+      output_cap_rows = 1;
+    }
+    GPU_Buffer* output_buffer = gpu_buffer_alloc_pooled(output_key, output_cap_rows * 2 * sizeof(U32), GPU_BufferFlag_Read, 0);
     GPU_Buffer* result_counter_buffer = gpu_buffer_alloc_pooled(str8_lit("scan_filter_result_counter"), 2 * sizeof(U32), GPU_BufferFlag_ReadWrite | GPU_BufferFlag_HostCached, 0);
     buffer_alloc_time += os_now_microseconds() - buffer_alloc_start;
     ProfEnd();
@@ -3111,7 +3126,7 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
     Temp speculative_scratch = scratch_begin(&arena, 1);
     U64 speculative_rows = 0;
     U32* speculative_indices = 0;
-    if (optimizer_fusion_enabled() && !keep_on_device)
+    if (optimizer_fusion_enabled() && !keep_on_device && !count_chunks)
     {
       speculative_rows = Min(settings_u64(str8_lit("QE_SCAN_SPECULATIVE_ROWS"), 4096), output_cap_rows);
       speculative_indices = push_array(speculative_scratch.arena, U32, Max(speculative_rows, (U64)1) * 2);
@@ -3137,7 +3152,7 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
       submit_wait_time += os_now_microseconds() - submit_wait_start;
       
       result_count = result_count32[0];
-      if (result_count <= output_cap_rows)
+      if (count_chunks || result_count <= output_cap_rows)
       {
         break;
       }
@@ -3154,7 +3169,11 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
       temp_end(fallback_arena);
     }
     
-    if (keep_on_device)
+    if (count_chunks)
+    {
+      counted_rows += result_count;
+    }
+    else if (keep_on_device)
     {
       out_selection->valid = 1;
       out_selection->table = table;
@@ -3229,6 +3248,19 @@ qe_scan_filter_selected(Arena* arena, CQL_Database* database, CQL_Table* table, 
     out_trace->gpu_cache_hit_count = gpu_cache_hit_count;
     out_trace->gpu_cache_miss_bytes = gpu_cache_miss_bytes;
     out_trace->gpu_cache_miss_count = gpu_cache_miss_count;
+  }
+  
+  if (count_chunks)
+  {
+    out_selection->count = counted_rows;
+    out_selection->count_only_done = 1;
+    result.count = counted_rows;
+    if (out_trace)
+    {
+      out_trace->rows_after = counted_rows;
+    }
+    ProfEnd();
+    return result;
   }
   
   ProfBegin("flatten result chunks");
@@ -3593,6 +3625,7 @@ qe_gather_numeric_column(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Co
     return values;
   }
   
+  U64 conversion_start = os_now_microseconds();
   U64* table_rows = rows->row_indices[table_slot];
   
   
@@ -3627,6 +3660,7 @@ qe_gather_numeric_column(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Co
   tp_temp_end(temp);
   
   scratch_end(scratch);
+  g_cql_conversion_us += os_now_microseconds() - conversion_start;
   
   ProfEnd();
   return values;
@@ -4247,6 +4281,7 @@ qe_column_dense_f64(Arena* arena, CQL_Column* column)
   }
   
   U64 range_size = 0;
+  U64 conversion_start = os_now_microseconds();
   void* base_ptr = cql_column_get_data_range(arena, column, r1u64(0, count), &range_size);
   
   Temp scratch = scratch_begin(&arena, 1);
@@ -4268,6 +4303,7 @@ qe_column_dense_f64(Arena* arena, CQL_Column* column)
   tp_temp_end(temp);
   
   scratch_end(scratch);
+  g_cql_conversion_us += os_now_microseconds() - conversion_start;
   
   ProfEnd();
   return values;
@@ -4292,12 +4328,15 @@ qe_aggregate_full_column_f64(Arena* arena, CQL_Column* column, B32 dict_codes, B
     F64* values = 0;
     if (dict_codes)
     {
+      U64 conversion_start = os_now_microseconds();
       values = qe_dict_codes_to_f64_dense(scratch.arena, column->dict_codes, rows);
+      g_cql_conversion_us += os_now_microseconds() - conversion_start;
     }
     else
     {
       values = qe_column_dense_f64(scratch.arena, column);
     }
+    U64 statistics_start = os_now_microseconds();
     if (!narrow_known)
     {
       column->agg_narrow = qe_values_round_trip_f32(values, rows, &column->agg_int_bound);
@@ -4313,6 +4352,7 @@ qe_aggregate_full_column_f64(Arena* arena, CQL_Column* column, B32 dict_codes, B
       column->agg_key_whole = qe_values_whole_range(values, rows, &column->agg_key_min, &column->agg_key_max);
       column->agg_key_generation = column->write_generation;
     }
+    g_cql_statistics_us += os_now_microseconds() - statistics_start;
     if (!buffer)
     {
       buffer = qe_aggregate_resident_store(column, 0, values, rows);
@@ -4336,13 +4376,17 @@ qe_aggregate_full_column_f32(Arena* arena, CQL_Column* column, B32 dict_codes)
     F64* values = 0;
     if (dict_codes)
     {
+      U64 dict_start = os_now_microseconds();
       values = qe_dict_codes_to_f64_dense(scratch.arena, column->dict_codes, rows);
+      g_cql_conversion_us += os_now_microseconds() - dict_start;
     }
     else
     {
       values = qe_column_dense_f64(scratch.arena, column);
     }
+    U64 conversion_start = os_now_microseconds();
     F32* narrow_values = qe_values_to_f32(scratch.arena, values, rows);
+    g_cql_conversion_us += os_now_microseconds() - conversion_start;
     buffer = qe_aggregate_resident_store(column, 1, narrow_values, rows);
     scratch_end(scratch);
   }
@@ -4693,6 +4737,7 @@ qe_gather_string_column(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Col
     return chunk;
   }
   
+  U64 conversion_start = os_now_microseconds();
   U64* table_rows = rows->row_indices[table_slot];
   
   // tec: a column is read in place, the chunk path below would build offsets for the whole touched span
@@ -4776,6 +4821,7 @@ qe_gather_string_column(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Col
       os_file_map_view_close(mapped_file_map, mapped_view, mapped_range);
     }
     scratch_end(scratch);
+    g_cql_conversion_us += os_now_microseconds() - conversion_start;
     ProfEnd();
     return chunk;
   }
@@ -4839,6 +4885,7 @@ qe_gather_string_column(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Col
   }
   
   scratch_end(scratch);
+  g_cql_conversion_us += os_now_microseconds() - conversion_start;
   ProfEnd();
   return chunk;
 }
@@ -11271,10 +11318,14 @@ qe_aggregate_impl(Arena* arena, CQL_Database* database, PLAN_RowSet* input, IR_N
     if (settings_u64(str8_lit("QE_GENERATE_COMPACT"), 1) != 0 && qk_enabled(row_count))
     {
       compact_kernel = qk_compact_kernel(scratch.arena, 0);
+    }
+    if (compact_kernel)
+    {
       compact_work_blocks = (num_slots + QK_COMPACT_BLOCK_SLOTS - 1) / QK_COMPACT_BLOCK_SLOTS;
     }
-    if (!compact_kernel)
+    else
     {
+      // tec: the precompiled kernel keeps its block of 256 slots, with the larger block of the generated one most offsets are never written
       compact_kernel = gpu_kernel_alloc(str8_lit("aggregate_compact"));
     }
 

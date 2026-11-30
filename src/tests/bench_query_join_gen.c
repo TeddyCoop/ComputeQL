@@ -1,6 +1,6 @@
 // compute_ql: joins on generated kernels against the precompiled ones. each query runs with QE_GENERATE_JOIN:0 and :1, the row counts and checksums have to agree,
 // and the kernels used are listed so the run shows which path it took
-// --rows=N sets the fact table size, --small-buffers lowers the GPU buffer limit so the streamed join pushdown runs
+// --rows=N sets the fact table size, --small-buffers lowers the GPU buffer limit so the streamed join pushdown runs, --setting=KEY:VALUE sets an engine setting
 #define BUILD_ENTRY_DEFINING_UNIT 1
 #define BUILD_CONSOLE_INTERFACE 1
 #define PROFILE_CUSTOM 1
@@ -123,6 +123,11 @@ entry_point(CmdLine* cmdline)
   {
     // tec: a fact table past the buffer limit takes the streamed paths, which is where the join pushdown and its probe kernel are
     settings_load_from_string(str8_lit("GPU_MAX_BUFFER_SIZE:4000000"));
+  }
+  String8List setting_list = cmd_line_strings(cmdline, str8_lit("setting"));
+  for (String8Node* setting_node = setting_list.first; setting_node; setting_node = setting_node->next)
+  {
+    settings_load_from_string(setting_node->string);
   }
   cql_init();
   gpu_init();

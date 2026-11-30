@@ -312,6 +312,8 @@ internal void      os_semaphore_drop(OS_Handle semaphore);
 internal OS_Handle os_library_open(String8 path);
 internal void      os_library_close(OS_Handle lib);
 internal VoidProc *os_library_load_proc(OS_Handle lib, String8 name);
+// tec: the file a loaded library came from, empty when it cannot be told
+internal String8   os_library_path(Arena *arena, OS_Handle lib);
 
 ////////////////////////////////
 //~ tec: @os_hooks Safe Calls (Implemented Per-OS)

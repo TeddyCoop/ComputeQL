@@ -424,15 +424,13 @@ main()
 
   uint capacity = out_indices.length() / 2u;
   uint pos = s_match_base + local_position;
-  while (live != 0u)
+  // tec: the counter already holds every match, rows past the buffer need no loop
+  while (live != 0u && pos < capacity)
   {
     uint k = uint(findLSB(live));
     live &= live - 1u;
-    if (pos < capacity)
-    {
-      out_indices[pos * 2u + 0u] = first_row + k;
-      out_indices[pos * 2u + 1u] = 0u;
-    }
+    out_indices[pos * 2u + 0u] = first_row + k;
+    out_indices[pos * 2u + 1u] = 0u;
     pos++;
   }
 }

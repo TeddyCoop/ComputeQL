@@ -1260,7 +1260,9 @@ gpu_vulkan_stream_copy(GPU_Stream* stream_handle, U32 slot_index, GPU_Buffer* de
     pending->size = size;
     slot->import_count += 1;
     stream->stats.imports_created += 1;
-    stream->stats.import_microseconds += os_now_microseconds() - import_start;
+    U64 import_elapsed = os_now_microseconds() - import_start;
+    stream->stats.import_microseconds += import_elapsed;
+    g_gpu_upload_times.import_us += import_elapsed;
     return 1;
   }
   
@@ -1270,7 +1272,9 @@ gpu_vulkan_stream_copy(GPU_Stream* stream_handle, U32 slot_index, GPU_Buffer* de
               size, slot->staging_cursor, slot->staging_capacity);
     return 0;
   }
+  U64 copy_start = os_now_microseconds();
   MemoryCopy((U8*)slot->staging_mapped + slot->staging_cursor, host_ptr, size);
+  g_gpu_upload_times.host_copy_us += os_now_microseconds() - copy_start;
   gpu_vulkan_stream_record_copy(stream, slot, slot->staging, slot->staging_cursor, destination, size);
   slot->staging_cursor += size;
   stream->stats.staged_bytes += size;
@@ -1403,7 +1407,9 @@ gpu_vulkan_stream_submit(GPU_Stream* stream_handle, U32 slot_index)
   // tec: the imports started when the copies were asked for are due now
   U64 join_start = os_now_microseconds();
   B32 imports_ok = gpu_vulkan_stream_join_imports(slot);
-  stream->stats.import_microseconds += os_now_microseconds() - join_start;
+  U64 join_elapsed = os_now_microseconds() - join_start;
+  stream->stats.import_microseconds += join_elapsed;
+  g_gpu_upload_times.import_us += join_elapsed;
   if (imports_ok)
   {
     for (U32 index = 0; index < slot->pending_copy_count; index++)
@@ -1450,6 +1456,13 @@ gpu_vulkan_stream_submit(GPU_Stream* stream_handle, U32 slot_index)
       slot->copy_recording = 0;
       slot->compute_recording = 0;
       return 0;
+    }
+    // tec: QE_TIME_COPIES:1 waits for the copy on its own so its time can be told apart, the query is slower for it
+    if (settings_u64(str8_lit("QE_TIME_COPIES"), 0) != 0)
+    {
+      U64 wait_start = os_now_microseconds();
+      vkQueueWaitIdle(g_vulkan_state->copy_queue);
+      g_gpu_upload_times.copy_wait_us += os_now_microseconds() - wait_start;
     }
   }
   
@@ -1995,6 +2008,7 @@ gpu_vulkan_ensure_staging_capacity(VkBufferUsageFlags usage, VkMemoryPropertyFla
     return;
   }
   
+  U64 alloc_start = os_now_microseconds();
   if (*capacity != 0)
   {
     vkUnmapMemory(g_vulkan_state->device, *memory);
@@ -2006,11 +2020,13 @@ gpu_vulkan_ensure_staging_capacity(VkBufferUsageFlags usage, VkMemoryPropertyFla
   if (!gpu_vulkan_alloc_raw_buffer(needed_size, usage, mem_props, buffer, memory))
   {
     *mapped = 0;
+    g_gpu_upload_times.alloc_us += os_now_microseconds() - alloc_start;
     return;
   }
   
   vkMapMemory(g_vulkan_state->device, *memory, 0, needed_size, 0, mapped);
   *capacity = needed_size;
+  g_gpu_upload_times.alloc_us += os_now_microseconds() - alloc_start;
 }
 
 // tec: uploads `data` into `dst` (a device-local, non-mapped buffer) via the persistent upload staging buffer
@@ -2027,12 +2043,16 @@ gpu_vulkan_staged_upload(GPU_VulkanBuffer* dst, void* data, U64 size)
     return;
   }
   
+  U64 copy_start = os_now_microseconds();
   MemoryCopy(g_vulkan_state->upload_staging_mapped, data, size);
+  g_gpu_upload_times.host_copy_us += os_now_microseconds() - copy_start;
   
   VkCommandBuffer cmd = gpu_vulkan_begin_one_time_cmd();
   VkBufferCopy copy_region = { .size = size };
   vkCmdCopyBuffer(cmd, g_vulkan_state->upload_staging_buffer, dst->buffer, 1, &copy_region);
+  U64 wait_start = os_now_microseconds();
   gpu_vulkan_end_and_submit_cmd_tagged(cmd, "staged_upload");
+  g_gpu_upload_times.copy_wait_us += os_now_microseconds() - wait_start;
 }
 
 // tec: downloads `size` bytes from `src` (a device-local, non-mapped buffer) into `data` via the persistent download staging buffer
@@ -2084,7 +2104,9 @@ gpu_vulkan_buffer_alloc(U64 size, GPU_BufferFlags flags, void* data)
   {
     VkMemoryPropertyFlags rebar_props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     U64 unrecovered_before = g_vulkan_state->unrecovered_alloc_failure_count;
+    U64 rebar_alloc_start = os_now_microseconds();
     B32 rebar_ok = gpu_vulkan_buffer_alloc_backing(result, size, usage, rebar_props, 0);
+    g_gpu_upload_times.alloc_us += os_now_microseconds() - rebar_alloc_start;
     // tec: a failed rebar allocation falls through to plain device local memory below, so it is not a failure of this call
     g_vulkan_state->unrecovered_alloc_failure_count = unrecovered_before;
     if (rebar_ok)
@@ -2098,7 +2120,9 @@ gpu_vulkan_buffer_alloc(U64 size, GPU_BufferFlags flags, void* data)
       }
       if (data)
       {
+        U64 rebar_copy_start = os_now_microseconds();
         MemoryCopy(result->mapped_ptr, data, size);
+        g_gpu_upload_times.host_copy_us += os_now_microseconds() - rebar_copy_start;
       }
       return (GPU_Buffer*)result;
     }
@@ -2115,7 +2139,10 @@ gpu_vulkan_buffer_alloc(U64 size, GPU_BufferFlags flags, void* data)
     mem_props |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
   }
   
-  if (!gpu_vulkan_buffer_alloc_backing(result, size, usage, mem_props, shared))
+  U64 alloc_start = os_now_microseconds();
+  B32 backed = gpu_vulkan_buffer_alloc_backing(result, size, usage, mem_props, shared);
+  g_gpu_upload_times.alloc_us += os_now_microseconds() - alloc_start;
+  if (!backed)
   {
     return 0;
   }
@@ -2124,7 +2151,9 @@ gpu_vulkan_buffer_alloc(U64 size, GPU_BufferFlags flags, void* data)
   {
     if (data)
     {
+      U64 copy_start = os_now_microseconds();
       MemoryCopy(result->mapped_ptr, data, size);
+      g_gpu_upload_times.host_copy_us += os_now_microseconds() - copy_start;
     }
   }
   else if (data)
@@ -2310,7 +2339,10 @@ internal GPU_Buffer*
 gpu_vulkan_buffer_import_host_readonly(void* host_ptr, U64 size)
 {
   GPU_VulkanBuffer* result = push_array(g_vulkan_state->arena, GPU_VulkanBuffer, 1);
-  if (!gpu_vulkan_import_host_into(result, host_ptr, size))
+  U64 import_start = os_now_microseconds();
+  B32 imported = gpu_vulkan_import_host_into(result, host_ptr, size);
+  g_gpu_upload_times.import_us += os_now_microseconds() - import_start;
+  if (!imported)
   {
     return 0;
   }
@@ -2398,7 +2430,9 @@ gpu_vulkan_buffer_write(GPU_Buffer* buffer_handle, void* data, U64 size)
   
   if (buffer->mapped_ptr)
   {
+    U64 copy_start = os_now_microseconds();
     MemoryCopy(buffer->mapped_ptr, data, size);
+    g_gpu_upload_times.host_copy_us += os_now_microseconds() - copy_start;
   }
   else
   {
@@ -2907,7 +2941,9 @@ gpu_vulkan_batch_buffer_write(GPU_Batch* batch_handle, GPU_Buffer* buffer_handle
   
   if (buffer->mapped_ptr)
   {
+    U64 copy_start = os_now_microseconds();
     MemoryCopy(buffer->mapped_ptr, data, size);
+    g_gpu_upload_times.host_copy_us += os_now_microseconds() - copy_start;
     return;
   }
   
@@ -2917,7 +2953,9 @@ gpu_vulkan_batch_buffer_write(GPU_Batch* batch_handle, GPU_Buffer* buffer_handle
     return;
   }
   
+  U64 staging_start = os_now_microseconds();
   MemoryCopy((U8*)g_vulkan_state->upload_staging_mapped + batch->upload_cursor, data, size);
+  g_gpu_upload_times.host_copy_us += os_now_microseconds() - staging_start;
   
   VkBufferCopy copy_region = { .srcOffset = batch->upload_cursor, .dstOffset = buffer->bind_offset, .size = size };
   vkCmdCopyBuffer(batch->cmd, g_vulkan_state->upload_staging_buffer, buffer->buffer, 1, &copy_region);

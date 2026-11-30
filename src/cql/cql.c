@@ -3573,6 +3573,7 @@ cql_column_ensure_string_dict(CQL_Column* column)
     return;
   }
   
+  U64 conversion_start = os_now_microseconds();
   if (column->dict)
   {
     arena_release(column->dict->arena);
@@ -3584,6 +3585,7 @@ cql_column_ensure_string_dict(CQL_Column* column)
   if (column->row_count < g_cql_state->dict_encode_min_rows)
   {
     column->dict_checked_generation = column->write_generation;
+    g_cql_conversion_us += os_now_microseconds() - conversion_start;
     ProfEnd();
     return;
   }
@@ -3680,6 +3682,7 @@ cql_column_ensure_string_dict(CQL_Column* column)
   column->dict_checked_generation = column->write_generation;
   
   scratch_end(scratch);
+  g_cql_conversion_us += os_now_microseconds() - conversion_start;
   ProfEnd();
 }
 
@@ -3831,6 +3834,7 @@ cql_column_ensure_zone_map(CQL_Column* column)
     return;
   }
   
+  U64 statistics_start = os_now_microseconds();
   column->zone_map = 0;
   column->zone_map_capacity = 0;
   column->zone_map_chunk_count = 0;
@@ -3872,6 +3876,7 @@ cql_column_ensure_zone_map(CQL_Column* column)
   }
   
   column->zonemap_checked_generation = column->write_generation;
+  g_cql_statistics_us += os_now_microseconds() - statistics_start;
   
   ProfEnd();
 }

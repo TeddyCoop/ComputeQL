@@ -12,6 +12,10 @@
 //   interp:   the same query on the bytecode interpreter (QE_PERQUERY_KERNELS:0, QE_SCAN_SIMPLE_KERNEL:0), row count and checksum must match
 // shaderc time comes from the generator's own counter, the rest of cold minus steady is pipeline creation and first use.
 // --rows=N table size, --shapes=N number of shapes, --seed=N shape seed (default: the clock, so the shapes are new to the driver's shader cache; rerun with the same seed for the driver cache hit case)
+// --satshapes=N: in place of the random trees, N different shapes for every number of comparisons from 1 to 8, as a conjunction and as a tree with a top level OR. no shape compares a column
+//             twice from the same side, and two sides of a column that must hold together leave a range between them, so every shape can match rows
+// --interleave=FILE: the configurations of the file are timed in turn, --rounds=N shuffled rounds per query (15 if not given), on the shapes, or on the queries of --sweep. every sample is
+//             written to bench_reports/perquery_samples.csv with the GPU kernel time of the run. see interleave_tree.cfg and interleave_count.cfg
 // the SPIR-V disk cache and the pipeline cache file must be empty for a cold run: run it with --setting=QE_SPIRV_DISK_CACHE:0 after deleting shaders\pipeline_cache.bin
 #define BUILD_ENTRY_DEFINING_UNIT 1
 #define BUILD_CONSOLE_INTERFACE 1
@@ -149,11 +153,47 @@ pc_load_table(Arena* arena, CQL_Database* database, PC_Table* data, U64 row_coun
 global F64 g_pc_fraction = 0.001;
 
 // tec: a leaf passes about 0.1% of the rows, so a tree of ORs stays small and the output does not dominate the time. the literal moves with the variant, the shape does not
+// tec: a lower bound at the middle of the column and an upper bound the fraction above it, both move with the variant so the range keeps its width
 internal String8
-pc_leaf(Arena* arena, U32 column, B32 upper, B32 inclusive, U64 variant)
+pc_range_leaf(Arena* arena, U32 column, B32 upper, char* op, U64 step)
+{
+  F64 f = upper ? 0.0 : g_pc_fraction;
+  switch (column)
+  {
+    case 0:
+    {
+      return push_str8f(arena, "a %s %llu", op, (U64)(1000000.0 + 2000000.0 * f) + step);
+    }
+    case 1:
+    {
+      return push_str8f(arena, "b %s %lld", op, (S64)(4294967296.0 * f) + (S64)step * 1000);
+    }
+    case 2:
+    {
+      return push_str8f(arena, "c %s %llu", op, (U64)(500000000000.0 + 1000000000000.0 * f) + step * 1000);
+    }
+    case 3:
+    {
+      // tec: d lies on a grid of 0.001, a narrower range can fall between two of its values
+      F64 width = (!upper && f < 0.002) ? 0.002 : f;
+      return push_str8f(arena, "d %s %.5f", op, 0.5 + width + (F64)step / 100000.0);
+    }
+    default:
+    {
+      return push_str8f(arena, "e %s %.2f", op, 500.0 + 1000.0 * f + (F64)step / 100.0);
+    }
+  }
+}
+
+internal String8
+pc_leaf(Arena* arena, U32 column, B32 upper, B32 inclusive, B32 ranged, U64 variant)
 {
   char* op = upper ? (inclusive ? ">=" : ">") : (inclusive ? "<=" : "<");
   U64 step = variant * 7;
+  if (ranged)
+  {
+    return pc_range_leaf(arena, column, upper, op, step);
+  }
   if (g_pc_fraction != 0.001)
   {
     F64 f = g_pc_fraction;
@@ -222,6 +262,8 @@ struct PC_Leaf
   U32 column;
   B32 upper;
   B32 inclusive;
+  // tec: the literal bounds a range in the middle of the column in place of a tail
+  B32 ranged;
 };
 
 typedef struct PC_Shape PC_Shape;
@@ -270,7 +312,7 @@ pc_where(Arena* arena, PC_Shape* shape, U64 variant)
       str8_list_push(arena, &parts, str8_lit("("));
     }
     PC_Leaf* leaf = &shape->leaves[i];
-    str8_list_push(arena, &parts, pc_leaf(arena, leaf->column, leaf->upper, leaf->inclusive, variant));
+    str8_list_push(arena, &parts, pc_leaf(arena, leaf->column, leaf->upper, leaf->inclusive, leaf->ranged, variant));
     if (shape->group_close[i])
     {
       str8_list_push(arena, &parts, str8_lit(")"));
@@ -282,6 +324,8 @@ pc_where(Arena* arena, PC_Shape* shape, U64 variant)
   }
   return str8_list_join(arena, &parts, 0);
 }
+
+#include "tests/perquery_study.h"
 
 // tec: one execution, planning to the last fetched value, in milliseconds
 // tec: the first value of the result of the last run, the count of a SELECT COUNT(*)
@@ -420,6 +464,8 @@ global F64 g_pc_sweep_target[PC_SWEEP_STEPS] = { 0.001, 0.01, 0.05, 0.1, 0.25, 0
 global F64 g_pc_sweep_and2[PC_SWEEP_STEPS] = { 0.0316, 0.1, 0.2236, 0.3162, 0.5, 0.7071 };
 global F64 g_pc_sweep_and4[PC_SWEEP_STEPS] = { 0.1778, 0.3162, 0.4729, 0.5623, 0.7071, 0.8409 };
 
+#define PC_SWEEP_SHAPE_CAP 16
+
 internal String8
 pc_sweep_leaf(Arena* arena, U32 column, F64 p)
 {
@@ -480,10 +526,9 @@ struct PC_SweepShape
   F64 target[PC_SWEEP_STEPS];
 };
 
-internal void
-pc_run_sweep(Arena* arena, CQL_Database* database, PC_Table* data, Bench_Report* report, U64 row_count, U64* failures)
+internal U32
+pc_sweep_shapes(Arena* arena, PC_Table* data, U64 row_count, PC_SweepShape* shapes)
 {
-  PC_SweepShape shapes[16] = {0};
   U32 shape_count = 0;
   char* numeric_labels[] = { "one comparison", "AND of 2 comparisons", "AND of 4 comparisons", "OR of 2 comparisons" };
   for (U32 n = 0; n < 4; n++)
@@ -523,6 +568,14 @@ pc_run_sweep(Arena* arena, CQL_Database* database, PC_Table* data, Bench_Report*
     shape->where[0] = text_cases[t].where.size > 0 ? text_cases[t].where : push_str8f(arena, "name = '%.*s'", str8_varg(sample_name));
     shape->target[0] = 0.0;
   }
+  return shape_count;
+}
+
+internal void
+pc_run_sweep(Arena* arena, CQL_Database* database, PC_Table* data, Bench_Report* report, U64 row_count, U64* failures)
+{
+  PC_SweepShape shapes[PC_SWEEP_SHAPE_CAP] = {0};
+  U32 shape_count = pc_sweep_shapes(arena, data, row_count, shapes);
 
   bench_report_section(report, "selectivity sweep and string shapes (%llu rows, SELECT COUNT(*))", row_count);
   bench_report_row_begin(report);
@@ -741,8 +794,14 @@ pc_run_cold(Arena* arena, CQL_Database* database, Bench_Report* report, U64 row_
   bench_report_cellf(report, "pipelines created");
   bench_report_cellf(report, "other (ms)");
   bench_report_cellf(report, "count");
+  bench_report_cellf(report, "statistics (ms)");
+  bench_report_cellf(report, "conversion (ms)");
+  bench_report_cellf(report, "allocation (ms)");
+  bench_report_cellf(report, "host copy (ms)");
+  bench_report_cellf(report, "import (ms)");
+  bench_report_cellf(report, "copy wait (ms)");
   bench_report_table_header_end(report);
-
+  
   for (U32 p = 0; p < ArrayCount(probes); p++)
   {
     PC_ColdProbe* probe = &probes[p];
@@ -758,7 +817,9 @@ pc_run_cold(Arena* arena, CQL_Database* database, Bench_Report* report, U64 row_
     U64 pipeline_us_before = g_vulkan_state->pipeline_create_us;
     U64 pipeline_count_before = g_vulkan_state->pipeline_create_count;
     U64 rows = 0, checksum = 0;
+    Bench_ColdSplit split_before = bench_cold_split_now();
     F64 ms = pc_run_once(database, sql, &rows, &checksum);
+    Bench_ColdSplit split = bench_cold_split_since(split_before);
     U64 count = g_pc_last_value;
     U64 shaderc_after = 0;
     qk_stats(&requested, &compiled, &failed, &shaderc_after);
@@ -789,9 +850,19 @@ pc_run_cold(Arena* arena, CQL_Database* database, Bench_Report* report, U64 row_
     bench_report_cellf(report, "%llu", pipelines);
     bench_report_cellf(report, "%.3f", other_ms);
     bench_report_cellf(report, "%llu", count);
+    bench_report_cellf(report, "%.3f", split.statistics_ms);
+    bench_report_cellf(report, "%.3f", split.conversion_ms);
+    bench_report_cellf(report, "%.3f", split.alloc_ms);
+    bench_report_cellf(report, "%.3f", split.host_copy_ms);
+    bench_report_cellf(report, "%.3f", split.import_ms);
+    bench_report_cellf(report, "%.3f", split.copy_wait_ms);
     bench_report_row_end(report);
+    printf("cold split, %s: statistics %.3f ms, conversion %.3f ms, allocation %.3f ms, host copy %.3f ms, import %.3f ms, copy wait %.3f ms\n",
+           probe->label, split.statistics_ms, split.conversion_ms, split.alloc_ms, split.host_copy_ms, split.import_ms, split.copy_wait_ms);
   }
 }
+
+#include "tests/perquery_study.c"
 
 internal void
 entry_point(CmdLine* cmdline)
@@ -855,18 +926,109 @@ entry_point(CmdLine* cmdline)
     settings_load_from_string(setting_node->string);
   }
 
+  U64 satisfiable_per_cell = cmd_line_has_argument(cmdline, str8_lit("satshapes")) ? u64_from_str8(cmd_line_string(cmdline, str8_lit("satshapes")), 10) : 0;
+  String8 config_path = cmd_line_string(cmdline, str8_lit("interleave"));
+  U32 rounds = cmd_line_has_argument(cmdline, str8_lit("rounds")) ? (U32)u64_from_str8(cmd_line_string(cmdline, str8_lit("rounds")), 10) : 15;
+  rounds = ClampTop(ClampBot(rounds, 1), PC_ROUND_CAP);
+
   cql_init();
   gpu_init();
   qk_init();
 
   Arena* arena = arena_alloc(.reserve_size = GB(2), .commit_size = MB(64));
   Bench_Report* report = bench_report_alloc(arena, "compute_ql cost of a new query shape");
+
+  // tec: every loop over the shapes reads this list
+  Bench_Rng rng = { seed };
+  PC_Shape* shapes = 0;
+  if (satisfiable_per_cell > 0 && !idrange)
+  {
+    // tec: 8 sizes, each as a conjunction and as a tree with an OR, less the tree of one comparison
+    U32 capacity = (U32)satisfiable_per_cell * 15;
+    shapes = push_array(arena, PC_Shape, capacity);
+    shape_count = pc_satisfiable_shapes(arena, &rng, (U32)satisfiable_per_cell, shapes, capacity);
+    bench_report_text(report, "satisfiable shapes: up to %llu for every number of comparisons and connective, %llu made, in place of the random trees", satisfiable_per_cell, shape_count);
+  }
+  else
+  {
+    shapes = push_array(arena, PC_Shape, shape_count);
+    for (U64 i = 0; i < shape_count; i++)
+    {
+      shapes[i] = pc_random_shape(&rng);
+    }
+  }
   bench_report_text(report, "pq: %llu rows, columns id u32, a u32, b i32, c u64, d f32, e f64; %llu random WHERE trees of 1 to 8 comparisons, seed %llu; %u timed runs per steady measurement", row_count, shape_count, seed, (U32)BENCH_TIMED_RUNS);
 
   CQL_Database* database = cql_database_alloc(str8_lit("pq_db"));
   cql_add_database(database);
   PC_Table data = {0};
   pc_load_table(arena, database, &data, row_count, sweep);
+
+  if (config_path.size > 0)
+  {
+    PC_Config* configs = push_array(arena, PC_Config, PC_CONFIG_CAP);
+    U32 config_count = pc_load_configs(arena, config_path, configs);
+    if (config_count == 0)
+    {
+      exit(1);
+    }
+    PC_SweepShape sweep_shapes[PC_SWEEP_SHAPE_CAP] = {0};
+    U32 sweep_shape_count = sweep ? pc_sweep_shapes(arena, &data, row_count, sweep_shapes) : 0;
+    PC_Query* queries = push_array(arena, PC_Query, sweep ? PC_SWEEP_SHAPE_CAP * PC_SWEEP_STEPS : shape_count);
+    U64 query_count = 0;
+    for (U32 sh = 0; sh < sweep_shape_count; sh++)
+    {
+      for (U32 step = 0; step < sweep_shapes[sh].where_count; step++)
+      {
+        PC_Query* query = &queries[query_count];
+        query_count += 1;
+        query->label = push_str8f(arena, "%s, %.1f%%, %s", sweep_shapes[sh].label, 100.0 * sweep_shapes[sh].target[step], sweep_shapes[sh].group);
+        query->sql = push_str8f(arena, "SELECT COUNT(*) FROM pq WHERE %.*s;", str8_varg(sweep_shapes[sh].where[step]));
+      }
+    }
+    for (U64 s = 0; s < shape_count && !sweep; s++)
+    {
+      String8 where = pc_where(arena, &shapes[s], 0);
+      PC_Query* query = &queries[query_count];
+      query_count += 1;
+      query->label = where;
+      query->sql = push_str8f(arena, "SELECT %s FROM pq WHERE %.*s;", g_pc_select, str8_varg(where));
+    }
+    bench_report_text(report, "interleaved: %llu queries, %u configurations from %.*s, %u rounds, order seed %llu, spin before the rounds %s", query_count, config_count, str8_varg(config_path), rounds, seed, g_pc_spinwarm ? "on" : "off");
+    for (U32 c = 0; c < config_count; c++)
+    {
+      StringJoin join = {0};
+      join.sep = str8_lit(" ");
+      String8List words = {0};
+      for (U32 i = 0; i < configs[c].setting_count; i++)
+      {
+        str8_list_push(arena, &words, configs[c].settings[i]);
+      }
+      String8 joined = str8_list_join(arena, &words, &join);
+      bench_report_text(report, "configuration %.*s: %.*s", str8_varg(configs[c].name), str8_varg(joined));
+    }
+    U64 interleave_failures = 0;
+    pc_run_interleave(arena, database, report, queries, query_count, configs, config_count, rounds, seed, &interleave_failures);
+    if (interleave_failures > 0)
+    {
+      bench_report_warn(report, "%llu runs failed or disagreed", interleave_failures);
+    }
+    if (!os_file_path_exists(str8_lit("bench_reports/")))
+    {
+      os_make_directory(str8_lit("bench_reports/"));
+    }
+    bench_report_write(report, str8_lit("bench_reports/perquery_compile_report.md"));
+    printf("interleave done, %llu queries, %llu runs failed or disagreed\n", query_count, interleave_failures);
+    arena_release(arena);
+    log_release();
+    ProfEnd();
+    ProfEndCapture();
+    if (interleave_failures > 0)
+    {
+      exit(1);
+    }
+    return;
+  }
 
   if (cold)
   {
@@ -956,7 +1118,6 @@ entry_point(CmdLine* cmdline)
     bench_report_text(report, "touch of every column before the first shape: %.3f ms", touch_ms);
   }
 
-  Bench_Rng rng = { seed };
   F64* cold_samples = push_array(arena, F64, shape_count);
   F64* shaderc_samples = push_array(arena, F64, shape_count);
   F64* pipeline_samples = push_array(arena, F64, shape_count);
@@ -968,7 +1129,7 @@ entry_point(CmdLine* cmdline)
 
   for (U64 s = 0; s < shape_count; s++)
   {
-    PC_Shape shape = pc_random_shape(&rng);
+    PC_Shape shape = shapes[s];
     String8 where = pc_where(arena, &shape, 0);
     String8 sql = push_str8f(arena, "SELECT %s FROM pq WHERE %.*s;", g_pc_select, str8_varg(where));
     String8 variant_where = pc_where(arena, &shape, 5);
@@ -1137,11 +1298,9 @@ entry_point(CmdLine* cmdline)
     bench_report_cellf(report, "precompiled (ms)");
     bench_report_cellf(report, "generated steady (ms)");
     bench_report_table_header_end(report);
-    Bench_Rng rng2 = { seed };
     for (U64 s2 = 0; s2 < shape_count; s2++)
     {
-      PC_Shape shape2 = pc_random_shape(&rng2);
-      String8 where2 = pc_where(arena, &shape2, 0);
+      String8 where2 = pc_where(arena, &shapes[s2], 0);
       String8 sql2 = push_str8f(arena, "SELECT %s FROM pq WHERE %.*s;", g_pc_select, str8_varg(where2));
       U64 r2_rows = 0, r2_checksum = 0;
       settings_load_from_string(str8_lit("QE_PERQUERY_KERNELS:0"));
@@ -1177,10 +1336,9 @@ entry_point(CmdLine* cmdline)
     bench_report_cellf(report, "pipeline creation (ms)");
     bench_report_cellf(report, "shaderc (ms)");
     bench_report_table_header_end(report);
-    Bench_Rng rng3 = { seed };
     for (U64 s3 = 0; s3 < shape_count; s3++)
     {
-      PC_Shape shape3 = pc_random_shape(&rng3);
+      PC_Shape shape3 = shapes[s3];
       String8 where3 = pc_where(arena, &shape3, 0);
       String8 sql3 = push_str8f(arena, "SELECT %s FROM pq WHERE %.*s;", g_pc_select, str8_varg(where3));
       U64 i_rows = 0, i_checksum = 0, s_rows = 0, s_checksum = 0;
