@@ -720,6 +720,10 @@ entry_point(CmdLine* cmdline)
   }
   String8 only = cmd_line_string(cmdline, str8_lit("only"));
   B32 explain = cmd_line_has_flag(cmdline, str8_lit("explain"));
+  // tec: --profile prints the GPU dispatch time of every query after its timed runs
+  B32 profile = cmd_line_has_flag(cmdline, str8_lit("profile"));
+  // tec: --dispatches times every dispatch, which serializes them, so the times of such a run are not for reporting
+  B32 dispatches = cmd_line_has_flag(cmdline, str8_lit("dispatches"));
   g_bench_print_samples = cmd_line_has_flag(cmdline, str8_lit("samples"));
   // tec: --setting=A:1,B:2 loads each comma separated setting
   String8List setting_list = cmd_line_strings(cmdline, str8_lit("setting"));
@@ -842,10 +846,19 @@ entry_point(CmdLine* cmdline)
     String8 other_sql = str8_cstring(test_case->other_sql ? test_case->other_sql : test_case->cql_sql);
     
     // tec: the first execution, with the resident chunks cleared, before any warm-up of this query
+    if (dispatches)
+    {
+      g_gpu_kernel_profile.enabled = 1;
+      gpu_kernel_profile_reset();
+    }
     Bench_ColdRun cql_cold = bench_cql_cold_run(database, cql_sql, 1);
     U64 cql_rows = 0, cql_checksum = 0;
     gpu_kernel_log_reset();
     Bench_Stats cql_stats = bench_run_cql_query(database, cql_sql, &cql_rows, &cql_checksum);
+    if (profile)
+    {
+      bench_profile_cql(database, label, cql_sql);
+    }
     bench_print_table_row(report, label, "cql", cql_rows, cql_checksum, &cql_stats);
     {
       // tec: uses are summed over the warmup and timed runs
@@ -853,6 +866,11 @@ entry_point(CmdLine* cmdline)
       String8 kernels = bench_kernel_log_string(kernel_scratch.arena);
       printf("  kernels: %.*s\n", str8_varg(kernels));
       scratch_end(kernel_scratch);
+    }
+    if (dispatches)
+    {
+      bench_print_dispatches();
+      g_gpu_kernel_profile.enabled = 0;
     }
     
     if (explain)

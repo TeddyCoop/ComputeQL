@@ -4670,6 +4670,7 @@ qe_aggregate_device(Arena* arena, CQL_Database* database, QE_DeviceRows* device,
   stub.aliases = push_array(arena, String8, device->table_count);
   stub.row_indices = push_array(arena, U64*, device->table_count);
   stub.count = device->count;
+  stub.may_hold_null_rows = device->may_hold_null_rows;
   for (U32 t = 0; t < device->table_count; t++)
   {
     stub.tables[t] = device->views[t].table;
@@ -4903,13 +4904,75 @@ qe_str8_compare(String8 a, String8 b)
   return 0;
 }
 
+internal B32
+qe_slot_may_hold_null_rows(PLAN_RowSet* rows, U64 table_slot)
+{
+  if (!rows->may_hold_null_rows || table_slot >= rows->table_count)
+  {
+    return 0;
+  }
+  // tec: rows that are still on the GPU can not be looked at
+  if (!rows->row_indices || !rows->row_indices[table_slot])
+  {
+    return 1;
+  }
+  for (U64 i = 0; i < rows->count; i++)
+  {
+    if (rows->row_indices[table_slot][i] == PLAN_NULL_ROW)
+    {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// tec: one flag per row of the set, 1 for a missing join row or a NULL stored in the column. 0 when no row is NULL
+internal U8*
+qe_row_null_flags(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Column* column)
+{
+  B32 column_has_nulls = column->null_flags != 0;
+  if (table_slot >= rows->table_count || (!column_has_nulls && !rows->may_hold_null_rows))
+  {
+    return 0;
+  }
+  U8* flags = 0;
+  for (U64 i = 0; i < rows->count; i++)
+  {
+    U64 row = rows->row_indices[table_slot][i];
+    if (row == PLAN_NULL_ROW || (column_has_nulls && cql_column_is_null(column, row)))
+    {
+      if (!flags)
+      {
+        flags = push_array(arena, U8, rows->count);
+      }
+      flags[i] = 1;
+    }
+  }
+  return flags;
+}
+
 internal int
 qe_sort_rows_compare_ctx(QE_SortRowsCtx* ctx, U64 ia, U64 ib)
 {
   for (U32 k = 0; k < ctx->num_keys; k++)
   {
     S32 cmp = 0;
-    
+
+    // tec: NULLs sort last in both directions, as DuckDB does by default
+    if (ctx->key_null[k])
+    {
+      B32 a_null = ctx->key_null[k][ia];
+      B32 b_null = ctx->key_null[k][ib];
+      if (a_null || b_null)
+      {
+        if (a_null && b_null)
+        {
+          continue;
+        }
+        return a_null ? 1 : -1;
+      }
+    }
+
     if (ctx->key_is_string[k])
     {
       CQL_StringDataChunk* chunk = &ctx->string_keys[k];
@@ -5525,14 +5588,26 @@ qe_sort_rows(Arena* arena, PLAN_RowSet* rows, IR_Node* order_by_ir, QE_SortHints
   B32 top_k_active = hints && hints->top_k > 0 && hints->top_k < real_count;
   B32 small_input = hints && hints->gpu_min_rows > 0 && real_count < hints->gpu_min_rows;
   
+  U8* key_null[QE_SORT_MAX_KEYS] = {0};
+  B32 any_null_key = 0;
+  for (U32 k = 0; k < num_keys; k++)
+  {
+    if (!key_fuzzy_scores[k])
+    {
+      key_null[k] = qe_row_null_flags(arena, rows, key_slots[k], key_columns[k]);
+      any_null_key |= key_null[k] != 0;
+    }
+  }
+
   // tec: no GPU string comparison kernel exists, so a string or fuzzy score key sorts a plain row idx arr on the CPU instead of the bitonic path below
-  if (any_string_key || any_fuzzy_key || top_k_active || small_input)
+  // the sort kernels read the value stored under a NULL, so a key that holds one is sorted here as well
+  if (any_string_key || any_fuzzy_key || any_null_key || top_k_active || small_input)
   {
     Temp scratch = scratch_begin(&arena, 1);
     U64 sort_t_start = os_now_microseconds();
     
     // tec: the parallel top k only ever hands back keep positions, so it never needs an entry per row
-    B32 parallel_top_k = top_k_active && real_count >= QE_TOP_K_PARALLEL_MIN_ROWS && app_thread_pool()->worker_count > 1;
+    B32 parallel_top_k = top_k_active && !any_null_key && real_count >= QE_TOP_K_PARALLEL_MIN_ROWS && app_thread_pool()->worker_count > 1;
     // tec: a top k over numeric columns reads them in place instead of gathering all of each first
     B32 native_top_k = parallel_top_k && qe_top_k_native_supported(rows, num_keys, key_is_string, key_fuzzy_scores, key_slots);
     
@@ -5541,6 +5616,7 @@ qe_sort_rows(Arena* arena, PLAN_RowSet* rows, IR_Node* order_by_ir, QE_SortHints
     for (U32 k = 0; k < num_keys && !native_top_k; k++)
     {
       ctx.key_desc[k] = key_desc[k];
+      ctx.key_null[k] = key_null[k];
       if (key_fuzzy_scores[k])
       {
         ctx.key_is_string[k] = 0;
@@ -6609,7 +6685,16 @@ qe_materialized_row_less(PLAN_Materialized* m, IR_Node* order_by_ir, U64 a, U64 
     }
     
     B32 desc = (col_node->first && col_node->first->type == IR_NodeType_Descending);
-    
+
+    if (col->is_null && (col->is_null[a] || col->is_null[b]))
+    {
+      if (col->is_null[a] && col->is_null[b])
+      {
+        continue;
+      }
+      return col->is_null[b] != 0;
+    }
+
     if (col->type == CQL_ColumnType_String8)
     {
       S32 cmp = qe_str8_compare(col->string_values[a], col->string_values[b]);
@@ -6869,20 +6954,27 @@ qe_aggregate_collect_exprs(Arena* arena, PLAN_RowSet* input, IR_Node* node, QE_A
           IR_Node* arg = n->first;
           B32 is_star = (!arg) || str8_match(arg->value, str8_lit("*"), 0);
           
-          if (is_star || info->func_code == QE_AGG_FUNC_COUNT)
-          {
-            info->arg_table = NULL;
-            info->arg_slot = max_U64;
-            info->arg_column = NULL;
-          }
-          else
+          info->arg_table = NULL;
+          info->arg_slot = max_U64;
+          info->arg_column = NULL;
+          if (!is_star)
           {
             String8 bare_name = {0};
             U64 slot = max_U64;
             CQL_Table* table = qe_resolve_column_table(input, arg->value, &bare_name, &slot);
-            info->arg_table = table;
-            info->arg_slot = slot;
-            info->arg_column = table ? cql_table_find_column(table, bare_name) : NULL;
+            CQL_Column* column = 0;
+            if (table)
+            {
+              column = cql_table_find_column(table, bare_name);
+            }
+            // tec: COUNT of a column that can not be NULL counts rows, otherwise the argument is kept
+            B32 counts_rows = info->func_code == QE_AGG_FUNC_COUNT && (!column || (!column->null_flags && !qe_slot_may_hold_null_rows(input, slot)));
+            if (!counts_rows)
+            {
+              info->arg_table = table;
+              info->arg_slot = slot;
+              info->arg_column = column;
+            }
           }
           
           if (info->func_code == QE_AGG_FUNC_APPROX_PERCENTILE)
@@ -7342,7 +7434,7 @@ qe_aggregate_finish(QE_AggExprInfo* expr, QE_AggregateAccumulator* accumulator)
 
 // tec: same result layout as the GPU path, group order is first appearance in the input
 internal U64
-qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_AggExprInfo* exprs, U32 num_exprs, F64** expr_args, U64** out_representatives, F64** out_results)
+qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_AggExprInfo* exprs, U32 num_exprs, F64** expr_args, U8** expr_missing, U64** out_representatives, F64** out_results, U8** out_empty)
 {
   U64 expr_stride = Max((U64)num_exprs, (U64)1);
   U64 max_groups = (keys->column_count == 0) ? 1 : row_count;
@@ -7414,6 +7506,10 @@ qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_
     for (U32 expr_index = 0; expr_index < num_exprs; expr_index += 1)
     {
       QE_AggregateAccumulator* accumulator = &accumulators[group * expr_stride + expr_index];
+      if (expr_missing && expr_missing[expr_index] && expr_missing[expr_index][row])
+      {
+        continue;
+      }
       F64 value = 0.0;
       if (expr_args[expr_index])
       {
@@ -7433,17 +7529,122 @@ qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_
   }
   
   F64* results = push_array(arena, F64, Max(group_count * num_exprs, (U64)1));
+  U8* empty = out_empty ? push_array(arena, U8, Max(group_count * num_exprs, (U64)1)) : 0;
   for (U64 group = 0; group < group_count; group += 1)
   {
     for (U32 expr_index = 0; expr_index < num_exprs; expr_index += 1)
     {
-      results[group * num_exprs + expr_index] = qe_aggregate_finish(&exprs[expr_index], &accumulators[group * expr_stride + expr_index]);
+      QE_AggregateAccumulator* accumulator = &accumulators[group * expr_stride + expr_index];
+      B32 no_value = accumulator->count == 0 && exprs[expr_index].func_code != QE_AGG_FUNC_COUNT;
+      results[group * num_exprs + expr_index] = no_value ? 0.0 : qe_aggregate_finish(&exprs[expr_index], accumulator);
+      if (empty)
+      {
+        empty[group * num_exprs + expr_index] = (U8)no_value;
+      }
     }
   }
-  
+
+  if (out_empty)
+  {
+    *out_empty = empty;
+  }
   *out_representatives = representatives;
   *out_results = results;
   return group_count;
+}
+
+// tec: aggregates over rows a LEFT JOIN left without a match, whose columns are NULL and are skipped. runs on the host
+internal PLAN_Materialized
+qe_aggregate_unmatched(Arena* arena, PLAN_RowSet* input, IR_Node* column_list_ir, B32 has_having, U64* group_slots, CQL_Column** group_columns, U32 num_group_cols, QE_AggExprInfo* exprs, U32 num_exprs)
+{
+  PLAN_Materialized result = {0};
+  if (!qe_aggregate_cpu_supported(exprs, num_exprs))
+  {
+    log_error("qe_aggregate: only COUNT, SUM, AVG, MIN and MAX are supported over the joined table of a LEFT JOIN with unmatched rows");
+    return result;
+  }
+
+  Temp scratch = scratch_begin(&arena, 1);
+
+  QE_AggregateKeys keys = {0};
+  keys.column_count = num_group_cols;
+  for (U32 c = 0; c < num_group_cols; c += 1)
+  {
+    if (group_columns[c]->type == CQL_ColumnType_String8)
+    {
+      keys.strings[c] = qe_gather_string_column(scratch.arena, input, group_slots[c], group_columns[c]);
+      keys.string_mask |= (1u << c);
+    }
+    else
+    {
+      keys.numeric[c] = qe_gather_numeric_column(scratch.arena, input, group_slots[c], group_columns[c]);
+    }
+  }
+
+  F64* expr_args[QE_AGG_MAX_EXPRS] = {0};
+  U8* expr_missing[QE_AGG_MAX_EXPRS] = {0};
+  for (U32 e = 0; e < num_exprs; e += 1)
+  {
+    CQL_Column* column = exprs[e].arg_column;
+    if (!column)
+    {
+      continue;
+    }
+    if (exprs[e].func_code != QE_AGG_FUNC_COUNT)
+    {
+      if (column->type == CQL_ColumnType_String8)
+      {
+        log_error("qe_aggregate: aggregate '%.*s' over a string column is not supported", str8_varg(exprs[e].display_name));
+        scratch_end(scratch);
+        return result;
+      }
+      expr_args[e] = qe_gather_numeric_column(scratch.arena, input, exprs[e].arg_slot, column);
+    }
+    expr_missing[e] = qe_row_null_flags(scratch.arena, input, exprs[e].arg_slot, column);
+  }
+
+  U64* representatives = 0;
+  F64* results = 0;
+  U8* empty = 0;
+  U64 group_count = qe_aggregate_cpu_reduce(scratch.arena, input->count, &keys, exprs, num_exprs, expr_args, expr_missing, &representatives, &results, &empty);
+
+  B32 any_empty = 0;
+  for (U64 i = 0; i < group_count * num_exprs; i += 1)
+  {
+    any_empty |= empty[i];
+  }
+  if (any_empty && has_having)
+  {
+    log_error("qe_aggregate: HAVING over a group whose aggregate is NULL is not supported");
+    scratch_end(scratch);
+    return result;
+  }
+
+  result = qe_aggregate_build_output(arena, input, column_list_ir, exprs, num_exprs, group_count, representatives, results);
+  for (U64 c = 0; c < result.column_count; c += 1)
+  {
+    for (U32 e = 0; e < num_exprs; e += 1)
+    {
+      if (!str8_match(result.columns[c].name, exprs[e].display_name, 0))
+      {
+        continue;
+      }
+      for (U64 group = 0; group < group_count; group += 1)
+      {
+        if (empty[group * num_exprs + e])
+        {
+          if (!result.columns[c].is_null)
+          {
+            result.columns[c].is_null = push_array(arena, U8, group_count);
+          }
+          result.columns[c].is_null[group] = 1;
+        }
+      }
+    }
+  }
+
+  scratch_end(scratch);
+  return result;
 }
 
 internal PLAN_Materialized
@@ -8531,7 +8732,7 @@ qe_aggregate_join_pushdown(Arena* arena, PLAN_RowSet* fact_rows, CQL_Table* dim_
     }
   }
   CQL_Column* dim_key = cql_table_find_column(dim_table, dim_bare);
-  if (!fact_key || !dim_key || resolved_fact != fact_table || dim_key->null_flags || dim_key->is_disk_backed)
+  if (!fact_key || !dim_key || resolved_fact != fact_table || fact_key->null_flags || dim_key->null_flags || dim_key->is_disk_backed)
   {
     ProfEnd();
     return 0;
@@ -10378,7 +10579,49 @@ qe_aggregate_impl(Arena* arena, CQL_Database* database, PLAN_RowSet* input, IR_N
       return result;
     }
   }
-  
+
+  // tec: after a LEFT JOIN a column of the joined table is NULL on unmatched rows, which the kernels would read as a value
+  if (input->may_hold_null_rows)
+  {
+    B32 groups_unmatched = 0;
+    for (U32 c = 0; c < num_group_cols; c++)
+    {
+      groups_unmatched |= qe_slot_may_hold_null_rows(input, group_slots[c]);
+    }
+    B32 reads_unmatched = 0;
+    for (U32 e = 0; e < num_exprs; e++)
+    {
+      if (exprs[e].arg_column)
+      {
+        reads_unmatched |= qe_slot_may_hold_null_rows(input, exprs[e].arg_slot);
+      }
+    }
+    if (device && (groups_unmatched || reads_unmatched))
+    {
+      *out_needs_host_rows = 1;
+      ProfEnd();
+      return result;
+    }
+    if (groups_unmatched)
+    {
+      log_error("qe_aggregate: GROUP BY a column of the joined table of a LEFT JOIN with unmatched rows is not supported");
+      ProfEnd();
+      return result;
+    }
+    if (reads_unmatched)
+    {
+      result = qe_aggregate_unmatched(arena, input, column_list_ir, having_ir != 0, group_slots, group_columns, num_group_cols, exprs, num_exprs);
+      if (out_trace && result.column_count > 0)
+      {
+        out_trace->input_row_count = row_count;
+        out_trace->group_count = result.count;
+        out_trace->used_cpu = 1;
+      }
+      ProfEnd();
+      return result;
+    }
+  }
+
   //- tec: no point spinning up a GPU dispatch for zero rows.
   if (row_count == 0)
   {
@@ -10719,7 +10962,7 @@ qe_aggregate_impl(Arena* arena, CQL_Database* database, PLAN_RowSet* input, IR_N
     
     U64* cpu_representatives = 0;
     F64* cpu_results = 0;
-    U64 cpu_groups = qe_aggregate_cpu_reduce(cpu_scratch.arena, row_count, &keys, exprs, num_exprs, expr_args, &cpu_representatives, &cpu_results);
+    U64 cpu_groups = qe_aggregate_cpu_reduce(cpu_scratch.arena, row_count, &keys, exprs, num_exprs, expr_args, 0, &cpu_representatives, &cpu_results, 0);
     result = qe_aggregate_build_output(arena, input, column_list_ir, exprs, num_exprs, cpu_groups, cpu_representatives, cpu_results);
     
     U64 qe_agg_t_cpu_done = os_now_microseconds();
@@ -11940,6 +12183,11 @@ qe_aggregate_impl(Arena* arena, CQL_Database* database, PLAN_RowSet* input, IR_N
     {
       reduce_kernel = qk_member_reduce_kernel(scratch.arena, arg_narrow, num_exprs, thread_func_codes, 0);
       thread_reduce = reduce_kernel != 0;
+    }
+    // tec: long chunks and aggregates without GROUP BY, a workgroup per chunk, so the dispatch is that of the precompiled kernel
+    if (!reduce_kernel && simple_funcs && settings_u64(str8_lit("QE_GENERATE_CHUNK_REDUCE"), 1) != 0 && qk_enabled(row_count))
+    {
+      reduce_kernel = qk_chunk_reduce_kernel(scratch.arena, arg_narrow, num_group_cols == 0, num_exprs, thread_func_codes, 0);
     }
     if (!reduce_kernel)
     {
@@ -14486,6 +14734,109 @@ qe_key_equal(CQL_Column* column, U64 row_a, U64 row_b)
   return cql_index_numeric_value(column, row_a) == cql_index_numeric_value(column, row_b);
 }
 
+// tec: a NULL key matches nothing, and the join kernels would compare the value stored in its place. rows NULL means every row
+internal U64*
+qe_rows_with_key(Arena* arena, CQL_Column* key_column, U64* rows, U64 row_count, U64* out_count)
+{
+  U64* kept = push_array_no_zero(arena, U64, Max(row_count, (U64)1));
+  U64 kept_count = 0;
+  for (U64 position = 0; position < row_count; position += 1)
+  {
+    U64 row = position;
+    if (rows)
+    {
+      row = rows[position];
+    }
+    if (!cql_column_is_null(key_column, row))
+    {
+      kept[kept_count] = row;
+      kept_count += 1;
+    }
+  }
+  *out_count = kept_count;
+  return kept;
+}
+
+// tec: the rows whose join key is NULL when want_null is 1, the others when it is 0
+internal PLAN_RowSet
+qe_left_rows_by_null_key(Arena* arena, PLAN_RowSet* rows, U64 key_slot, CQL_Column* key_column, B32 want_null)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  U64* positions = push_array_no_zero(scratch.arena, U64, Max(rows->count, (U64)1));
+  U64 position_count = 0;
+  for (U64 position = 0; position < rows->count; position += 1)
+  {
+    U64 row = rows->row_indices[key_slot][position];
+    B32 is_null = row == PLAN_NULL_ROW || cql_column_is_null(key_column, row) != 0;
+    if (is_null == want_null)
+    {
+      positions[position_count] = position;
+      position_count += 1;
+    }
+  }
+
+  PLAN_RowSet result = *rows;
+  result.count = position_count;
+  result.row_indices = push_array(arena, U64*, rows->table_count);
+  for (U64 t = 0; t < rows->table_count; t += 1)
+  {
+    result.row_indices[t] = push_array_no_zero(arena, U64, Max(position_count, (U64)1));
+    for (U64 i = 0; i < position_count; i += 1)
+    {
+      result.row_indices[t][i] = rows->row_indices[t][positions[i]];
+    }
+  }
+  if (rows->scores)
+  {
+    result.scores = push_array_no_zero(arena, F64, Max(position_count, (U64)1));
+    for (U64 i = 0; i < position_count; i += 1)
+    {
+      result.scores[i] = rows->scores[positions[i]];
+    }
+  }
+  scratch_end(scratch);
+  return result;
+}
+
+// tec: joined may be empty with no tables at all, unmatched are left rows that get no right row
+internal PLAN_RowSet
+qe_join_append_unmatched(Arena* arena, PLAN_RowSet* joined, PLAN_RowSet* unmatched, CQL_Table* right_table, String8 right_alias)
+{
+  U64 left_table_count = unmatched->table_count;
+  PLAN_RowSet result = {0};
+  result.table_count = left_table_count + 1;
+  result.tables = push_array(arena, CQL_Table*, result.table_count);
+  MemoryCopy(result.tables, unmatched->tables, left_table_count * sizeof(CQL_Table*));
+  result.tables[left_table_count] = right_table;
+  result.aliases = push_array(arena, String8, result.table_count);
+  if (unmatched->aliases)
+  {
+    MemoryCopy(result.aliases, unmatched->aliases, left_table_count * sizeof(String8));
+  }
+  result.aliases[left_table_count] = right_alias;
+
+  result.count = joined->count + unmatched->count;
+  result.row_indices = push_array(arena, U64*, result.table_count);
+  for (U64 t = 0; t < result.table_count; t += 1)
+  {
+    result.row_indices[t] = push_array_no_zero(arena, U64, Max(result.count, (U64)1));
+    for (U64 i = 0; i < joined->count; i += 1)
+    {
+      result.row_indices[t][i] = joined->row_indices[t][i];
+    }
+    for (U64 i = 0; i < unmatched->count; i += 1)
+    {
+      U64 row = PLAN_NULL_ROW;
+      if (t < left_table_count)
+      {
+        row = unmatched->row_indices[t][i];
+      }
+      result.row_indices[t][joined->count + i] = row;
+    }
+  }
+  return result;
+}
+
 // tec: a match only has to be found once, so duplicate keys on the build side are dropped and a semi join cannot fan out. rows NULL means every row
 internal U64*
 qe_distinct_key_rows(Arena* arena, CQL_Column* key_column, U64* rows, U64 row_count, U64* out_count)
@@ -14659,7 +15010,44 @@ qe_hash_join_impl(Arena* arena, PLAN_RowSet* left, CQL_Table* right_table, Strin
   B32 is_anti_join = str8_match(join_type, str8_lit("anti"), StringMatchFlag_CaseInsensitive);
   
   // tec: left rows that only exist on the GPU need a key with no host row list: numeric, or dictcoded and a join that keeps the rows of both sides
-  B32 device_join = device_left && out_device && !is_string_key && !is_filter_join && left->table_count + 1 <= QE_DEVICE_ROWS_MAX_TABLES;
+  B32 is_left_join = str8_match(join_type, str8_lit("left"), StringMatchFlag_CaseInsensitive);
+  
+  // tec: the columns of a second key equality, an inner join drops a row that holds a NULL in either
+  CQL_Column* right_second_key = 0;
+  CQL_Column* left_second_key = 0;
+  U64 left_second_key_slot = max_U64;
+  if (hints && hints->second_key && !is_filter_join && !is_left_join)
+  {
+    IR_Node* second_a = hints->second_key->first;
+    IR_Node* second_b = 0;
+    if (second_a)
+    {
+      second_b = second_a->next;
+    }
+    if (second_a && second_b)
+    {
+      B32 a_is_right = qe_column_belongs_to_table(right_table, right_alias, second_a->value);
+      IR_Node* second_right = second_b;
+      IR_Node* second_left = second_a;
+      if (a_is_right)
+      {
+        second_right = second_a;
+        second_left = second_b;
+      }
+      right_second_key = cql_table_find_column(right_table, qe_bare_column_name(second_right->value));
+      String8 second_left_bare = {0};
+      CQL_Table* second_left_table = qe_resolve_column_table(left, second_left->value, &second_left_bare, &left_second_key_slot);
+      if (second_left_table)
+      {
+        left_second_key = cql_table_find_column(second_left_table, second_left_bare);
+      }
+    }
+  }
+  
+  B32 left_may_hold_null_rows = hints && hints->left_rows_may_be_null;
+  B32 left_second_may_be_null = left_second_key && (left_second_key->null_flags != 0 || left_may_hold_null_rows);
+  B32 left_key_may_be_null = left_key_column->null_flags != 0 || left_may_hold_null_rows || (left_second_key && left_second_key->null_flags != 0);
+  B32 device_join = device_left && out_device && !left_key_may_be_null && !is_string_key && !is_filter_join && left->table_count + 1 <= QE_DEVICE_ROWS_MAX_TABLES;
   if (device_join && dict_key)
   {
     cql_column_ensure_string_dict(left_key_column);
@@ -14677,6 +15065,77 @@ qe_hash_join_impl(Arena* arena, PLAN_RowSet* left, CQL_Table* right_table, Strin
     }
     ProfEnd();
     return result;
+  }
+  
+  if (left_second_may_be_null && !device_left)
+  {
+    PLAN_RowSet keyed = qe_left_rows_by_null_key(arena, left, left_second_key_slot, left_second_key, 0);
+    if (keyed.count < left->count)
+    {
+      if (keyed.count > 0)
+      {
+        result = qe_hash_join_impl(arena, &keyed, right_table, right_alias, right_rows, right_count, join_type, condition, hints, out_trace, 0, 0);
+      }
+      else
+      {
+        PLAN_RowSet empty = {0};
+        result = qe_join_append_unmatched(arena, &empty, &keyed, right_table, right_alias);
+      }
+      ProfEnd();
+      return result;
+    }
+  }
+  
+  // tec: left rows with a NULL key are taken out before the probe, a LEFT JOIN gets them back unmatched
+  if (left_key_may_be_null && !device_left)
+  {
+    PLAN_RowSet unmatched = qe_left_rows_by_null_key(arena, left, left_key_slot, left_key_column, 1);
+    if (unmatched.count > 0)
+    {
+      PLAN_RowSet keyed = qe_left_rows_by_null_key(arena, left, left_key_slot, left_key_column, 0);
+      if (keyed.count > 0)
+      {
+        result = qe_hash_join_impl(arena, &keyed, right_table, right_alias, right_rows, right_count, join_type, condition, hints, out_trace, 0, 0);
+        if (is_left_join && result.table_count != 0)
+        {
+          result = qe_join_append_unmatched(arena, &result, &unmatched, right_table, right_alias);
+        }
+      }
+      else if (is_filter_join)
+      {
+        result = keyed;
+      }
+      else
+      {
+        PLAN_RowSet empty = {0};
+        if (!is_left_join)
+        {
+          unmatched.count = 0;
+        }
+        result = qe_join_append_unmatched(arena, &empty, &unmatched, right_table, right_alias);
+      }
+      ProfEnd();
+      return result;
+    }
+  }
+  
+  if (right_key_column->null_flags)
+  {
+    U64 source_count = right_table->row_count;
+    if (right_rows)
+    {
+      source_count = right_count;
+    }
+    right_rows = qe_rows_with_key(arena, right_key_column, right_rows, source_count, &right_count);
+  }
+  if (right_second_key && right_second_key->null_flags)
+  {
+    U64 source_count = right_table->row_count;
+    if (right_rows)
+    {
+      source_count = right_count;
+    }
+    right_rows = qe_rows_with_key(arena, right_second_key, right_rows, source_count, &right_count);
   }
   
   if (is_filter_join && !right_key_column->is_unique)
@@ -14698,8 +15157,6 @@ qe_hash_join_impl(Arena* arena, PLAN_RowSet* left, CQL_Table* right_table, Strin
     right_subset.row_indices = &right_rows;
     right_subset.count = right_count;
   }
-  B32 is_left_join = str8_match(join_type, str8_lit("left"), StringMatchFlag_CaseInsensitive);
-  
   U64 num_buckets = 1;
   while (num_buckets < build_row_count) num_buckets <<= 1;
   

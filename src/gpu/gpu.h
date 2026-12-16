@@ -45,6 +45,10 @@ struct GPU_KernelLog
 };
 global GPU_KernelLog g_gpu_kernel_log = {0};
 
+// tec: QE_LOG_LIBRARY_KERNELS:1 logs each kernel that was not generated for a query, once per name, when it is first dispatched
+global B32 g_gpu_log_library_dispatches = 0;
+global GPU_KernelLog g_gpu_library_dispatches = {0};
+
 // tec: GPU time per kernel name, for finding where a query spends its time. off unless enabled is set, then every dispatch of a batch gets a pair of timestamps
 // (the start waits for all earlier commands, so the time is that of the dispatch alone) and the batch adds them here when it ends
 #define GPU_KERNEL_PROFILE_CAP 96
@@ -56,6 +60,9 @@ struct GPU_KernelProfile
   String8 names[GPU_KERNEL_PROFILE_CAP];
   U64 total_ns[GPU_KERNEL_PROFILE_CAP];
   U64 dispatches[GPU_KERNEL_PROFILE_CAP];
+  // tec: dispatches that got no timestamps, outside a batch or in a stream
+  U64 untimed_single;
+  U64 untimed_stream;
 };
 global GPU_KernelProfile g_gpu_kernel_profile = {0};
 
@@ -64,6 +71,7 @@ internal void gpu_kernel_profile_add(String8 name, U64 nanoseconds);
 
 internal void gpu_kernel_log_reset(void);
 internal void gpu_kernel_log_note(String8 name);
+internal void gpu_library_dispatch_note(String8 name);
 
 global U64 g_gpu_fault_alloc_at = 0;
 

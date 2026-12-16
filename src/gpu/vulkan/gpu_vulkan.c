@@ -1360,6 +1360,8 @@ gpu_vulkan_stream_dispatch(GPU_Stream* stream_handle, U32 slot_index, GPU_Kernel
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vulkan_state->shared_pipeline_layout, 0, 1, &slot->set, 0, 0);
   vkCmdPushConstants(cmd, g_vulkan_state->shared_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kernel->push_constants), kernel->push_constants);
+  gpu_library_dispatch_note(kernel->name);
+  g_gpu_kernel_profile.untimed_stream += g_gpu_kernel_profile.enabled != 0;
   vkCmdDispatch(cmd, (global_work_size + local_work_size - 1) / local_work_size, 1, 1);
   slot->dispatched_since_barrier = 1;
 }
@@ -2883,6 +2885,8 @@ gpu_vulkan_kernel_execute(GPU_Kernel* kernel_handle, U32 global_work_size, U32 l
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vulkan_state->shared_pipeline_layout, 0, 1, &kernel->descriptor_set, 0, 0);
   vkCmdPushConstants(cmd, g_vulkan_state->shared_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kernel->push_constants), kernel->push_constants);
   
+  gpu_library_dispatch_note(kernel->name);
+  g_gpu_kernel_profile.untimed_single += g_gpu_kernel_profile.enabled != 0;
   vkCmdDispatch(cmd, group_count, 1, 1);
   
   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_vulkan_state->timestamp_query_pool, 1);
@@ -3029,6 +3033,7 @@ gpu_vulkan_batch_kernel_execute(GPU_Batch* batch_handle, GPU_Kernel* kernel_hand
     vkCmdWriteTimestamp(batch->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_vulkan_state->profile_query_pool, profile_query);
   }
 
+  gpu_library_dispatch_note(kernel->name);
   vkCmdDispatch(batch->cmd, group_count, 1, 1);
 
   if (profiled)

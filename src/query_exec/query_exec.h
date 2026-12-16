@@ -230,6 +230,9 @@ struct QE_JoinHints
   
   IR_Node* second_key;
   B32 second_key_applied;
+  
+  // tec: a LEFT JOIN below leaves unmatched rows, whose columns read as NULL
+  B32 left_rows_may_be_null;
 };
 
 //- tec: packing two whole number join keys into one exact F64
@@ -408,6 +411,8 @@ struct QE_DeviceRows
   B32 valid;
   // tec: set by a consumer that could not use the rows, before it touched them
   B32 declined;
+  // tec: a LEFT JOIN below may have left rows without a match
+  B32 may_hold_null_rows;
   U64 count;
   U32 table_count;
   QE_DeviceSelection views[QE_DEVICE_ROWS_MAX_TABLES];
@@ -434,6 +439,8 @@ internal Rng1U64* qe_scan_build_dispatch_ranges(Arena* arena, CQL_Table* table, 
 typedef struct PLAN_RowSet PLAN_RowSet;
 struct PLAN_RowSet
 {
+  // tec: a LEFT JOIN below may have put PLAN_NULL_ROW into row_indices
+  B32 may_hold_null_rows;
   CQL_Table** tables;
   String8* aliases;
   U64 table_count;
@@ -843,11 +850,14 @@ struct QE_SortRowsCtx
   B32 key_desc[QE_SORT_MAX_KEYS];
   F64* numeric_keys[QE_SORT_MAX_KEYS];        // tec: dense, indexed by output-row position (0..count-1)
   CQL_StringDataChunk string_keys[QE_SORT_MAX_KEYS];
+  U8* key_null[QE_SORT_MAX_KEYS];            // tec: 1 where the key is NULL, 0 when the key holds none
 };
 
 global QE_SortRowsCtx* g_qe_sort_rows_ctx = 0;
 
 internal S32 qe_str8_compare(String8 a, String8 b);
+internal B32 qe_slot_may_hold_null_rows(PLAN_RowSet* rows, U64 table_slot);
+internal U8* qe_row_null_flags(Arena* arena, PLAN_RowSet* rows, U64 table_slot, CQL_Column* column);
 internal int qe_sort_rows_compare_ctx(QE_SortRowsCtx* ctx, U64 ia, U64 ib);
 internal int qe_sort_rows_compare(const void* a, const void* b);
 
@@ -1012,7 +1022,8 @@ internal B32 qe_aggregate_cpu_supported(QE_AggExprInfo* exprs, U32 num_exprs);
 internal U64 qe_aggregate_hash_key(QE_AggregateKeys* keys, U64 row);
 internal B32 qe_aggregate_keys_equal(QE_AggregateKeys* keys, U64 a, U64 b);
 internal F64 qe_aggregate_finish(QE_AggExprInfo* expr, QE_AggregateAccumulator* accumulator);
-internal U64 qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_AggExprInfo* exprs, U32 num_exprs, F64** expr_args, U64** out_representatives, F64** out_results);
+internal U64 qe_aggregate_cpu_reduce(Arena* arena, U64 row_count, QE_AggregateKeys* keys, QE_AggExprInfo* exprs, U32 num_exprs, F64** expr_args, U8** expr_missing, U64** out_representatives, F64** out_results, U8** out_empty);
+internal PLAN_Materialized qe_aggregate_unmatched(Arena* arena, PLAN_RowSet* input, IR_Node* column_list_ir, B32 has_having, U64* group_slots, CQL_Column** group_columns, U32 num_group_cols, QE_AggExprInfo* exprs, U32 num_exprs);
 
 //- tec: t-digest
 // tec: a t-digest centroid - a (mean, weight) pair.
@@ -1049,6 +1060,9 @@ internal B32 qe_join_type_is_filter(String8 join_type);
 internal U64 qe_key_hash(CQL_Column* column, U64 row);
 internal B32 qe_key_equal(CQL_Column* column, U64 row_a, U64 row_b);
 internal U64* qe_distinct_key_rows(Arena* arena, CQL_Column* key_column, U64* rows, U64 row_count, U64* out_count);
+internal U64* qe_rows_with_key(Arena* arena, CQL_Column* key_column, U64* rows, U64 row_count, U64* out_count);
+internal PLAN_RowSet qe_left_rows_by_null_key(Arena* arena, PLAN_RowSet* rows, U64 key_slot, CQL_Column* key_column, B32 want_null);
+internal PLAN_RowSet qe_join_append_unmatched(Arena* arena, PLAN_RowSet* joined, PLAN_RowSet* unmatched, CQL_Table* right_table, String8 right_alias);
 internal PLAN_RowSet qe_join_filter_left_rows(Arena* arena, PLAN_RowSet* left, U32* pairs, U64 pair_count, B32 keep_matched);
 internal B32 qe_column_belongs_to_table(CQL_Table* table, String8 alias, String8 column_name);
 internal IR_Node* qe_find_equi_condition(PLAN_RowSet* left_rows, CQL_Table* right_table, String8 right_alias, IR_Node* condition);

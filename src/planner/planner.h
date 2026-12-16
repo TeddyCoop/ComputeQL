@@ -11,6 +11,7 @@ internal PLAN_ExecResult plan_execute_filter_scan(Arena* arena, CQL_Database* da
 internal PLAN_ExecResult plan_execute_node(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node* select_ir_node, QE_TraceCtx* trace);
 internal PLAN_ExecResult plan_execute_top_n(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node* select_ir_node, QE_TraceCtx* trace);
 internal PLAN_Node* plan_add_semi_join(Arena* arena, CQL_Database* database, PLAN_Node* input, IR_Node* semi_ir);
+internal B32 plan_has_left_join(PLAN_Node* plan);
 internal B32 plan_node_is_join(PLAN_Node* plan);
 internal void plan_apply_limit(PLAN_ExecResult* result, IR_Node* offset_node, IR_Node* limit_node);
 internal PLAN_RowSet plan_reverse_rowset(Arena* arena, PLAN_RowSet* rows);

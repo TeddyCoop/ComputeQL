@@ -109,6 +109,7 @@ gpu_init(void)
     os_abort(1);
   }
   
+  g_gpu_log_library_dispatches = settings_u64(str8_lit("QE_LOG_LIBRARY_KERNELS"), 0) != 0;
   g_active_gpu_backend_reg = gpu_choose_backend_registration();
   if (!g_active_gpu_backend_reg)
   {
@@ -360,6 +361,32 @@ gpu_kernel_log_note(String8 name)
   g_gpu_kernel_log.names[slot] = name;
   g_gpu_kernel_log.uses[slot] = 1;
   g_gpu_kernel_log.count += 1;
+}
+
+internal void
+gpu_library_dispatch_note(String8 name)
+{
+  if (!g_gpu_log_library_dispatches || str8_match(str8_prefix(name, 3), str8_lit("qk_"), 0))
+  {
+    return;
+  }
+  for (U32 i = 0; i < g_gpu_library_dispatches.count; i++)
+  {
+    if (str8_match(g_gpu_library_dispatches.names[i], name, 0))
+    {
+      g_gpu_library_dispatches.uses[i] += 1;
+      return;
+    }
+  }
+  if (g_gpu_library_dispatches.count >= GPU_KERNEL_LOG_CAP)
+  {
+    return;
+  }
+  U32 slot = g_gpu_library_dispatches.count;
+  g_gpu_library_dispatches.names[slot] = name;
+  g_gpu_library_dispatches.uses[slot] = 1;
+  g_gpu_library_dispatches.count += 1;
+  log_info("gpu: library kernel dispatched: %.*s", str8_varg(name));
 }
 
 internal GPU_Kernel*

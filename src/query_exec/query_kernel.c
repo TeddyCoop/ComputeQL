@@ -2902,6 +2902,117 @@ qk_hash_reduce_kernel(Arena* arena, B32 fixed, U32 num_exprs, U32 func_codes, U3
   return qk_kernel_from_source(arena, source, out_name);
 }
 
+// tec: aggregate_reduce.comp and aggregate_reduce_f32.comp (narrow) for COUNT, SUM, AVG, MIN and MAX. each thread folds every 256th row of the chunk into its own registers,
+// then one shared array is reused to combine them, once per value the query asks for. the order of the additions is that of the precompiled kernel
+internal GPU_Kernel*
+qk_chunk_reduce_kernel(Arena* arena, B32 narrow, B32 identity, U32 num_exprs, U32 func_codes, String8* out_name)
+{
+  if (!qk_compiler_available() || num_exprs == 0 || num_exprs > 8)
+  {
+    return 0;
+  }
+  for (U32 e = 0; e < num_exprs; e++)
+  {
+    if (((func_codes >> (e * 4)) & 0xf) > 4)
+    {
+      return 0;
+    }
+  }
+  g_qk_state.kernels_requested += 1;
+  Temp scratch = scratch_begin(&arena, 1);
+  String8List out = {0};
+  str8_list_pushf(scratch.arena, &out,
+                  "#version 450\n"
+                  "#extension GL_ARB_gpu_shader_fp64 : enable\n"
+                  "layout(local_size_x = 256) in;\n");
+  if (!identity)
+  {
+    str8_list_pushf(scratch.arena, &out, "layout(std430, binding = 0) readonly buffer MembersBuf { uint group_member_rows[]; };\n");
+  }
+  str8_list_pushf(scratch.arena, &out,
+                  "layout(std430, binding = 1) readonly buffer ChunkRangeBuf { uint chunk_range[]; };\n"
+                  "layout(std430, binding = 2) readonly buffer ChunkGroupBuf { uint chunk_group[]; };\n"
+                  "layout(std430, binding = 3) buffer ReprBuf { uint representative_row_out[]; };\n"
+                  "layout(std430, binding = 4) buffer PartialsBuf { double partials_out[]; };\n");
+  for (U32 e = 0; e < num_exprs; e++)
+  {
+    if (((func_codes >> (e * 4)) & 0xf) != 0)
+    {
+      str8_list_pushf(scratch.arena, &out, "layout(std430, binding = %u) readonly buffer Arg%uBuf { %s arg%u[]; };\n", 5 + e, e, narrow ? "float" : "double", e);
+    }
+  }
+  str8_list_pushf(scratch.arena, &out,
+                  "layout(push_constant) uniform PushConstants { uint words[16]; } pc;\n"
+                  "shared double sh_value[256];\n"
+                  "void\nmain()\n{\n"
+                  "  uint chunk_id = gl_WorkGroupID.x;\n"
+                  "  if (chunk_id >= pc.words[0])\n  {\n    return;\n  }\n"
+                  "  uint tid = gl_LocalInvocationID.x;\n"
+                  "  uint start = chunk_range[chunk_id * 2u];\n"
+                  "  uint end = chunk_range[chunk_id * 2u + 1u];\n"
+                  "  if (tid == 0u)\n  {\n    representative_row_out[chunk_group[chunk_id]] = %s;\n  }\n",
+                  identity ? "start" : "group_member_rows[start]");
+  for (U32 e = 0; e < num_exprs; e++)
+  {
+    U32 func = (func_codes >> (e * 4)) & 0xf;
+    if (func != 0)
+    {
+      str8_list_pushf(scratch.arena, &out, "  double value%u = %s;\n", e, func == 3 ? "1.0e300lf" : func == 4 ? "-1.0e300lf" : "0.0lf");
+    }
+  }
+  str8_list_pushf(scratch.arena, &out, "  for (uint m = start + tid; m < end; m += 256u)\n  {\n    uint row = %s;\n", identity ? "m" : "group_member_rows[m]");
+  for (U32 e = 0; e < num_exprs; e++)
+  {
+    U32 func = (func_codes >> (e * 4)) & 0xf;
+    if (func == 1 || func == 2)
+    {
+      str8_list_pushf(scratch.arena, &out, "    value%u += double(arg%u[row]);\n", e, e);
+    }
+    else if (func == 3 || func == 4)
+    {
+      str8_list_pushf(scratch.arena, &out,
+                      "    {\n      double v = double(arg%u[row]);\n      if (v %s value%u)\n      {\n        value%u = v;\n      }\n    }\n",
+                      e, func == 3 ? "<" : ">", e, e);
+    }
+  }
+  str8_list_pushf(scratch.arena, &out, "  }\n");
+  for (U32 e = 0; e < num_exprs; e++)
+  {
+    U32 func = (func_codes >> (e * 4)) & 0xf;
+    if (func != 0)
+    {
+      str8_list_pushf(scratch.arena, &out,
+                      "  sh_value[tid] = value%u;\n  barrier();\n"
+                      "  for (uint stride = 128u; stride > 0u; stride >>= 1u)\n  {\n"
+                      "    if (tid < stride)\n    {\n",
+                      e);
+      if (func == 3 || func == 4)
+      {
+        str8_list_pushf(scratch.arena, &out,
+                        "      if (sh_value[tid + stride] %s sh_value[tid])\n      {\n        sh_value[tid] = sh_value[tid + stride];\n      }\n",
+                        func == 3 ? "<" : ">");
+      }
+      else
+      {
+        str8_list_pushf(scratch.arena, &out, "      sh_value[tid] += sh_value[tid + stride];\n");
+      }
+      str8_list_pushf(scratch.arena, &out, "    }\n    barrier();\n  }\n");
+    }
+    str8_list_pushf(scratch.arena, &out,
+                    "  if (tid == 0u)\n  {\n    uint base = (chunk_id * %uu + %uu) * 4u;\n"
+                    "    partials_out[base] = %s;\n    partials_out[base + 1u] = double(end - start);\n"
+                    "    partials_out[base + 2u] = %s;\n    partials_out[base + 3u] = %s;\n  }\n  barrier();\n",
+                    num_exprs, e,
+                    func == 1 || func == 2 ? "sh_value[0]" : "0.0lf",
+                    func == 3 ? "sh_value[0]" : "1.0e300lf",
+                    func == 4 ? "sh_value[0]" : "-1.0e300lf");
+  }
+  str8_list_pushf(scratch.arena, &out, "}\n");
+  String8 source = str8_list_join(arena, &out, 0);
+  scratch_end(scratch);
+  return qk_kernel_from_source(arena, source, out_name);
+}
+
 // tec: the member list reduce of aggregate_reduce.comp and aggregate_reduce_f32.comp (narrow) for chunks of a few rows. the precompiled kernel gives each chunk a workgroup of 256
 // threads and folds their partials through shared memory once per expression, which costs far more than the work when a group has a handful of rows. here one thread reduces a whole chunk
 // from registers. the bindings, push constants and the partials layout are the same, so the host dispatches total_chunks threads instead of total_chunks workgroups.

@@ -255,6 +255,8 @@ internal GPU_Kernel* qk_having_kernel(Arena* arena, String8 condition, String8* 
 internal GPU_Kernel* qk_hash_assign_kernel(Arena* arena, U32 num_group_cols, U32 string_mask, String8* out_name);
 // tec: the atomic hash aggregation, F32 arguments (fixed 0) or F64 arguments scaled by powers of ten (fixed 1). bindings and push constants as aggregate_hash_reduce_f32.comp and _fixed.comp
 internal GPU_Kernel* qk_member_reduce_kernel(Arena* arena, B32 narrow, U32 num_exprs, U32 func_codes, String8* out_name);
+// tec: aggregate_reduce.comp with a workgroup per chunk, over a member list or, with identity set, over the rows themselves. same bindings and dispatch size
+internal GPU_Kernel* qk_chunk_reduce_kernel(Arena* arena, B32 narrow, B32 identity, U32 num_exprs, U32 func_codes, String8* out_name);
 #define QK_COMPACT_BLOCK_SLOTS 1024
 internal GPU_Kernel* qk_compact_kernel(Arena* arena, String8* out_name);
 internal GPU_Kernel* qk_hash_reduce_kernel(Arena* arena, B32 fixed, U32 num_exprs, U32 func_codes, U32 scales, String8* out_name);

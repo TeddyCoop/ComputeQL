@@ -4643,6 +4643,11 @@ optimizer_collect_outer_tables(CQL_Database* database, IR_Node* select_ir, OPT_O
     }
     else if (child->type == IR_NodeType_Join && child->first && child->first->type == IR_NodeType_Table)
     {
+      // tec: the key of a LEFT JOIN's right table can be NULL, which the semi join kernels do not handle
+      if (str8_match(child->value, str8_lit("left"), StringMatchFlag_CaseInsensitive))
+      {
+        return 0;
+      }
       table_ir = child->first;
     }
     if (!table_ir)

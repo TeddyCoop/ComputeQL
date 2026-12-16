@@ -375,6 +375,18 @@ bench_cql_consume_result(PLAN_ExecResult* result, IR_Node* select_node, U64* out
 
 // tec: the kernels named in the GPU kernel log since the last gpu_kernel_log_reset,
 // "none" when the query ran no kernel at all
+// tec: the kernel log counts loads, and some kernels are loaded and never run. this lists what was dispatched since the last reset
+internal void
+bench_print_dispatches(void)
+{
+  printf("  dispatched:");
+  for (U32 i = 0; i < g_gpu_kernel_profile.count; i++)
+  {
+    printf(" %.*s x%llu", str8_varg(g_gpu_kernel_profile.names[i]), g_gpu_kernel_profile.dispatches[i]);
+  }
+  printf("\n");
+}
+
 internal String8
 bench_kernel_log_string(Arena* arena)
 {
@@ -494,6 +506,53 @@ bench_run_cql_query(CQL_Database* database, String8 sql_text, U64* out_row_count
   *out_row_count = last_row_count;
   *out_checksum = last_checksum;
   return stats;
+}
+
+//~ tec: share of a query's time the GPU is busy
+// timestamps around every dispatch, which waits for the ones before, so a profiled run is slower than a timed one and its times are only compared with each other.
+// copies to and from the device are not dispatches and are not counted
+
+#define BENCH_PROFILE_RUNS 5
+
+internal void
+bench_profile_cql(CQL_Database* database, String8 label, String8 sql_text)
+{
+  F64 execute_ms[BENCH_PROFILE_RUNS];
+  F64 gpu_ms[BENCH_PROFILE_RUNS];
+  U64 dispatches = 0;
+  g_gpu_kernel_profile.enabled = 1;
+  for (U32 run = 0; run < BENCH_PROFILE_RUNS; run++)
+  {
+    Temp scratch = scratch_begin(0, 0);
+    Arena* arena = scratch.arena;
+    SQL_TokenizeResult tok = sql_tokenize_from_text(arena, sql_text);
+    SQL_Node* ast = sql_parse(arena, tok.tokens, tok.count, sql_text);
+    IR_Query* ir_query = ir_generate_from_ast(arena, ast);
+    IR_Node* select_node = ir_query->execution_nodes;
+    U64 temp_mark = database->temp_table_count;
+    gpu_kernel_profile_reset();
+    U64 start = os_now_microseconds();
+    PLAN_ExecResult result = plan_run_select(arena, database, select_node, NULL);
+    execute_ms[run] = (F64)(os_now_microseconds() - start) / 1000.0;
+    U64 nanoseconds = 0;
+    dispatches = 0;
+    for (U32 k = 0; k < g_gpu_kernel_profile.count; k++)
+    {
+      nanoseconds += g_gpu_kernel_profile.total_ns[k];
+      dispatches += g_gpu_kernel_profile.dispatches[k];
+    }
+    gpu_ms[run] = (F64)nanoseconds / 1000000.0;
+    U64 row_count = 0;
+    bench_cql_consume_result(&result, select_node, &row_count);
+    cql_database_release_temp_tables_from(database, temp_mark);
+    scratch_end(scratch);
+  }
+  g_gpu_kernel_profile.enabled = 0;
+  bench_sort_f64(execute_ms, BENCH_PROFILE_RUNS);
+  bench_sort_f64(gpu_ms, BENCH_PROFILE_RUNS);
+  printf("profile, %.*s: exec %.3f ms, gpu dispatches %.3f ms, %llu dispatches, %llu single and %llu stream dispatches not timed\n",
+         str8_varg(label), execute_ms[BENCH_PROFILE_RUNS / 2], gpu_ms[BENCH_PROFILE_RUNS / 2], dispatches,
+         g_gpu_kernel_profile.untimed_single, g_gpu_kernel_profile.untimed_stream);
 }
 
 //~ tec: first execution of a query

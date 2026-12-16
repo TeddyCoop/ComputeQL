@@ -1,5 +1,6 @@
 // compute_ql: GROUP BY through the member list reduce, the generated one thread per chunk kernel against aggregate_reduce(_f32).comp. each query runs with
-// QE_GENERATE_MEMBER_REDUCE:0 and :1, the answers have to agree and the kernels used are listed. --rows=N sets the table size
+// QE_GENERATE_MEMBER_REDUCE:0 and :1, the answers have to agree and the kernels used are listed. --rows=N sets the table size.
+// --chunk does the same for QE_GENERATE_CHUNK_REDUCE, over queries with long chunks or no GROUP BY
 #define BUILD_ENTRY_DEFINING_UNIT 1
 #define BUILD_CONSOLE_INTERFACE 1
 #define PROFILE_CUSTOM 1
@@ -151,10 +152,32 @@ entry_point(CmdLine* cmdline)
     "SELECT name, SUM(d), COUNT(*) FROM pq GROUP BY name;",
     "SELECT a, COUNT(*), SUM(d), MIN(e), MAX(e) FROM pq WHERE c > 500000000000 GROUP BY a;",
   };
-  printf("member reduce: %llu rows\n", row_count);
+  char* chunk_queries[] =
+  {
+    "SELECT COUNT(*), SUM(d), AVG(d), MIN(d), MAX(d) FROM pq WHERE b > 0;",
+    "SELECT COUNT(*), SUM(e), AVG(e), MIN(e), MAX(e) FROM pq;",
+    "SELECT SUM(a), MIN(b), MAX(c), AVG(d), COUNT(*) FROM pq WHERE d < 0.5;",
+    "SELECT COUNT(*) FROM pq WHERE e > 500.0;",
+    "SELECT COUNT(*), SUM(d), MIN(d), MAX(e) FROM pq WHERE b > 2147483646;",
+    "SELECT tag, COUNT(*), SUM(d), MIN(d), MAX(d) FROM pq GROUP BY tag;",
+    "SELECT tag, SUM(e), AVG(e), MIN(e), MAX(e) FROM pq WHERE c > 500000000000 GROUP BY tag;",
+    "SELECT tag, COUNT(*) FROM pq GROUP BY tag;",
+    "SELECT tag, SUM(d), SUM(e), MIN(a), MAX(a), SUM(b), MIN(c), AVG(a), COUNT(*) FROM pq GROUP BY tag;",
+  };
+  B32 chunk = cmd_line_has_flag(cmdline, str8_lit("chunk"));
+  char** cases = chunk ? chunk_queries : queries;
+  U32 case_count = chunk ? ArrayCount(chunk_queries) : ArrayCount(queries);
+  String8 setting_off = chunk ? str8_lit("QE_GENERATE_CHUNK_REDUCE:0") : str8_lit("QE_GENERATE_MEMBER_REDUCE:0");
+  String8 setting_on = chunk ? str8_lit("QE_GENERATE_CHUNK_REDUCE:1") : str8_lit("QE_GENERATE_MEMBER_REDUCE:1");
+  printf("%s reduce: %llu rows\n", chunk ? "chunk" : "member", row_count);
+  // tec: with the chunk reduce generated, the side without a member reduce would not be the precompiled kernel
+  if (!chunk)
+  {
+    settings_load_from_string(str8_lit("QE_GENERATE_CHUNK_REDUCE:0"));
+  }
   U64 failures = 0;
   U64 generated_count = 0;
-  for (U32 i = 0; i < ArrayCount(queries); i++)
+  for (U32 i = 0; i < case_count; i++)
   {
     U64 rows[2] = {0};
     U64 sums[2] = {0};
@@ -162,9 +185,9 @@ entry_point(CmdLine* cmdline)
     String8 kernels[2];
     for (U32 mode = 0; mode < 2; mode++)
     {
-      settings_load_from_string(mode ? str8_lit("QE_GENERATE_MEMBER_REDUCE:1") : str8_lit("QE_GENERATE_MEMBER_REDUCE:0"));
+      settings_load_from_string(mode ? setting_on : setting_off);
       gpu_kernel_log_reset();
-      stats[mode] = bench_run_cql_query(database, str8_cstring(queries[i]), &rows[mode], &sums[mode]);
+      stats[mode] = bench_run_cql_query(database, str8_cstring(cases[i]), &rows[mode], &sums[mode]);
       kernels[mode] = bench_kernel_log_string(arena);
     }
     B32 precompiled_reduce = str8_find_needle(kernels[0], 0, str8_lit("aggregate_reduce"), 0) < kernels[0].size;
@@ -180,10 +203,10 @@ entry_point(CmdLine* cmdline)
     }
     printf("%-9llu groups  precompiled %8.3f ms  generated %8.3f ms  %5.2fx%s%s\n    [%.*s]\n    [%.*s]\n    %s\n",
            rows[1], stats[0].execute_median, stats[1].execute_median, stats[0].execute_median / Max(stats[1].execute_median, 0.0001),
-           match ? "" : "  !! MISMATCH", precompiled_reduce ? "" : "  (member reduce not used)", str8_varg(kernels[0]), str8_varg(kernels[1]), queries[i]);
+           match ? "" : "  !! MISMATCH", precompiled_reduce ? "" : "  (precompiled reduce not used)", str8_varg(kernels[0]), str8_varg(kernels[1]), cases[i]);
     fflush(stdout);
   }
-  printf("%llu of %u queries ran the member list reduce on a generated kernel, %llu failures\n", generated_count, (U32)ArrayCount(queries), failures);
+  printf("%llu of %u queries ran the reduce on a generated kernel, %llu failures\n", generated_count, case_count, failures);
   arena_release(arena);
   log_release();
   ProfEnd();

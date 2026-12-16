@@ -997,7 +997,7 @@ app_execute_query_capture(Arena* arena, String8 sql_query, CQL_Database** io_dat
         }
         
         //- tec: value group
-        Temp scratch = scratch_begin(0, 0);
+        Temp scratch = scratch_begin(&arena, 1);
         
         // tec: maps value-group position -> table->columns[] slot
         U64* column_slots = push_array(scratch.arena, U64, Max(table->column_count, 1));
@@ -1298,7 +1298,7 @@ app_execute_query_capture(Arena* arena, String8 sql_query, CQL_Database** io_dat
           new_column->decimal_scale = decimal_scale;
           new_column->enum_type = enum_type;
           
-          Temp backfill_scratch = scratch_begin(0, 0);
+          Temp backfill_scratch = scratch_begin(&arena, 1);
           for (U64 i = 0; i < existing_row_count; i++)
           {
             void* default_value = cql_zero_value_for_type(backfill_scratch.arena, column_type);
@@ -1424,7 +1424,7 @@ app_execute_query_capture(Arena* arena, String8 sql_query, CQL_Database** io_dat
         IR_Node* table_node = ir_node_find_child(ir_execution_node, IR_NodeType_Table);
         IR_Node* import_file_node = ir_node_find_child(ir_execution_node, IR_NodeType_Literal);
         
-        Temp scratch = scratch_begin(0, 0);
+        Temp scratch = scratch_begin(&arena, 1);
         String8 filepath = push_str8f(scratch.arena, "%.*s",
                                       str8_varg(import_file_node->value));
         CQL_Table* table = cql_table_import_csv_streaming(database, table_node->value, filepath);
@@ -1462,7 +1462,7 @@ app_execute_query_capture(Arena* arena, String8 sql_query, CQL_Database** io_dat
         
         if (result.supported && select_output_columns)
         {
-          Temp scratch = scratch_begin(0, 0);
+          Temp scratch = scratch_begin(&arena, 1);
           
           U64 out_column_count = 0;
           if (capture_structured)

@@ -821,7 +821,11 @@ entry_point(CmdLine* cmdline)
   }
   B32 run_duckdb = !cmd_line_has_flag(cmdline, str8_lit("no_duckdb")) && row_count <= duckdb_max_rows;
   B32 explain = cmd_line_has_flag(cmdline, str8_lit("explain"));
+  // tec: --profile prints the GPU dispatch time of every query after its timed runs
+  B32 profile = cmd_line_has_flag(cmdline, str8_lit("profile"));
   B32 explain_cold = cmd_line_has_flag(cmdline, str8_lit("explain_cold"));
+  // tec: --dispatches times every dispatch, which serializes them, so the times of such a run are not for reporting
+  B32 dispatches = cmd_line_has_flag(cmdline, str8_lit("dispatches"));
   B32 run_group_join = !cmd_line_has_flag(cmdline, str8_lit("no_group_join"));
   // tec: --duckdb_only loads and queries duckdb's table without cql's, so the two engines never hold a copy of the table in one process
   B32 duckdb_only = cmd_line_has_flag(cmdline, str8_lit("duckdb_only"));
@@ -868,7 +872,7 @@ entry_point(CmdLine* cmdline)
     snprintf(setting, sizeof(setting), "CQL_COLUMN_ARENA_RESERVE_SIZE:%llu", row_count * sizeof(U32) + MB(256));
     settings_load_from_string(str8_cstring(setting));
   }
-  // tec: --setting can be given more than once
+  // tec: --setting=A:1,B:2, a second --setting is ignored
   String8List setting_list = cmd_line_strings(cmdline, str8_lit("setting"));
   for (String8Node* setting_node = setting_list.first; setting_node; setting_node = setting_node->next)
   {
@@ -1214,6 +1218,11 @@ entry_point(CmdLine* cmdline)
     qe_resident_clear();
     QE_ResidentStats resident_before = qe_resident_stats();
     gpu_kernel_log_reset();
+    if (dispatches)
+    {
+      g_gpu_kernel_profile.enabled = 1;
+      gpu_kernel_profile_reset();
+    }
     cql_cold = bench_cql_cold_run(database, sql, 1);
     F64 cold_ms = cql_cold.total_ms;
     SS_Result verified = ss_run_cql_once(database, sql);
@@ -1224,6 +1233,11 @@ entry_point(CmdLine* cmdline)
       str8_list_pushf(report->arena, &notes, "%.*s: kernels %.*s", str8_varg(label), str8_varg(kernels));
       scratch_end(kernel_scratch);
     }
+    if (dispatches)
+    {
+      bench_print_dispatches();
+      g_gpu_kernel_profile.enabled = 0;
+    }
     QE_ResidentStats resident_after = qe_resident_stats();
     if (!ss_check_result(report, test_case, &verified))
     {
@@ -1232,6 +1246,10 @@ entry_point(CmdLine* cmdline)
     }
     
     Bench_Stats cql_stats = bench_run_cql_query(database, sql, &cql_rows, &cql_checksum);
+    if (profile)
+    {
+      bench_profile_cql(database, label, sql);
+    }
     bench_print_table_row(report, label, "cql", cql_rows, cql_checksum, &cql_stats);
     QE_ResidentStats resident_warm = qe_resident_stats();
     printf("  cold (nothing resident) %.1f ms, copied %.0f MB; warm median %.1f ms, %.0f MB resident, %.0f MB hit during the timed runs\n",
@@ -1274,6 +1292,10 @@ entry_point(CmdLine* cmdline)
       {
         bench_check_match(report, label, "cql", cql_rows, cql_checksum, "duckdb", rows, checksum);
       }
+    }
+    else if (!duckdb_only)
+    {
+      bench_print_cold_pair(label, &cql_cold, 0);
     }
     
     // tec: the same query on a duckdb table with 1 and 2 byte columns. a query that reads neither of them is the same as the duckdb row above

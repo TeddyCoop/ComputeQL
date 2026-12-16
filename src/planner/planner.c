@@ -70,6 +70,22 @@ plan_add_semi_join(Arena* arena, CQL_Database* database, PLAN_Node* input, IR_No
 }
 
 internal B32
+plan_has_left_join(PLAN_Node* plan)
+{
+  if (!plan)
+  {
+    return 0;
+  }
+  if (plan->type == PLAN_NodeType_Join && str8_match(plan->value, str8_lit("left"), StringMatchFlag_CaseInsensitive))
+  {
+    return 1;
+  }
+  B32 below_first = plan_has_left_join(plan->input);
+  B32 below_second = plan_has_left_join(plan->input2);
+  return below_first || below_second;
+}
+
+internal B32
 plan_node_is_join(PLAN_Node* plan)
 {
   B32 is_join = plan->type == PLAN_NodeType_Join;
@@ -624,7 +640,9 @@ plan_execute_node(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node
         }
         // tec: a scan that does not leave its rows on the GPU can skip making them when all that is wanted is how many there are
         IR_Node* count_having = ir_node_find_child(select_ir_node, IR_NodeType_Having);
-        selection.count_only_requested = !count_having && qe_aggregate_is_global_count(plan->group_by, plan->column_list);
+        // tec: the shortcut answers COUNT(col) with the row count, which is wrong when the column holds NULLs
+        B32 count_has_nulls = cql_table_may_have_nulls(plan->input->input->table);
+        selection.count_only_requested = !count_having && !count_has_nulls && qe_aggregate_is_global_count(plan->group_by, plan->column_list);
         result = plan_execute_filter_scan(arena, database, plan->input, trace, &selection);
         device_alias = plan->input->input->alias;
       }
@@ -684,8 +702,10 @@ plan_execute_node(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node
           {
             device = qe_device_rows_from_selection(&selection, device_alias);
           }
+          B32 left_below = plan_has_left_join(plan->input);
           if (device.valid)
           {
+            device.may_hold_null_rows = left_below;
             aggregated = qe_aggregate_device(arena, database, &device, plan->group_by, plan->column_list, having_ir, &hints, node_trace ? &node_trace->aggregate : NULL, &materialized);
             if (identity_device)
             {
@@ -711,6 +731,7 @@ plan_execute_node(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node
           }
           if (!aggregated)
           {
+            result.rows.may_hold_null_rows = left_below;
             materialized = qe_aggregate(arena, database, &result.rows, plan->group_by, plan->column_list, having_ir, &hints, node_trace ? &node_trace->aggregate : NULL);
             if (materialized.column_count == 0)
             {
@@ -796,6 +817,7 @@ plan_execute_node(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Node
         else
         {
           QE_NodeTrace* node_trace = qe_trace_record_begin(trace, plan, PLAN_NodeType_Sort);
+          result.rows.may_hold_null_rows = plan_has_left_join(plan->input);
           result.rows = qe_sort_rows(arena, &result.rows, plan->order_by, &hints, node_trace ? &node_trace->sort : NULL);
         }
       }
@@ -951,6 +973,7 @@ plan_execute_top_n(Arena* arena, CQL_Database* database, PLAN_Node* plan, IR_Nod
   }
   else
   {
+    result.rows.may_hold_null_rows = plan_has_left_join(plan->input);
     result.rows = qe_sort_rows(arena, &result.rows, plan->order_by, &hints, sort_trace);
   }
   
@@ -1293,6 +1316,7 @@ plan_execute_join(Arena* arena, CQL_Database* database, PLAN_Node* join_plan, IR
   QE_JoinTrace* join_trace = node_trace ? &node_trace->join : NULL;
   QE_JoinHints join_hints = {0};
   optimizer_join_hints(join_plan, &join_hints);
+  join_hints.left_rows_may_be_null = plan_has_left_join(join_plan->input);
   
   // tec: a residual equality between the two sides is offered to the join as a second key
   IR_Node* second_key_leaf = NULL;
@@ -2293,7 +2317,7 @@ plan_rewrite_predicates(Arena* arena, CQL_Database* database, IR_Node* node)
 
 //~ tec: window functions
 
-// tec: NULLs sort as the smallest value, ahead of everything else
+// tec: NULLs compare as the largest value
 internal S32
 plan_window_key_compare(PLAN_WindowKey* key, U64 a, U64 b)
 {
@@ -2301,7 +2325,7 @@ plan_window_key_compare(PLAN_WindowKey* key, U64 a, U64 b)
   B32 b_null = key->is_null && key->is_null[b];
   if (a_null || b_null) 
   {
-    return (a_null == b_null) ? 0 : (a_null ? -1 : 1);
+    return (a_null == b_null) ? 0 : (a_null ? 1 : -1);
   }
   
   if (key->is_string) 
@@ -2323,7 +2347,10 @@ plan_window_row_compare(const void* pa, const void* pb)
     S32 cmp = plan_window_key_compare(&ctx->keys[k], a, b);
     if (cmp != 0) 
     {
-      return ctx->keys[k].descending ? -cmp : cmp;
+      // tec: NULLs sort last in both directions, as DuckDB does by default
+      PLAN_WindowKey* key = &ctx->keys[k];
+      B32 null_involved = key->is_null && (key->is_null[a] || key->is_null[b]);
+      return (key->descending && !null_involved) ? -cmp : cmp;
     }
   }
   return (a < b) ? -1 : (a > b) ? 1 : 0;

@@ -115,7 +115,7 @@ arena_push(Arena *arena, U64 size, U64 align)
   // tec: commit new pages, if needed
   if(current->cmt < pos_pst && !(current->flags & ArenaFlag_LargePages))
   {
-    U64 cmt_pst_aligned = AlignPow2(pos_pst, current->cmt_size);
+    U64 cmt_pst_aligned = AlignPow2(pos_pst, (U64)current->cmt_size);
     U64 cmt_pst_clamped = Min(cmt_pst_aligned, current->res);
     
     U64 cmt_size = cmt_pst_clamped - current->cmt;
