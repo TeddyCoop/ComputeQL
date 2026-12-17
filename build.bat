@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 
 set MSVC=1
 set CLANG=0
@@ -35,6 +36,16 @@ for %%a in (%*) do (
   if /i "%%a"=="debug" (set DEBUG=1& set RELEASE=0)
 )
 
+:: check the machine for the chosen compiler, CQL_CLANG is only set for the check
+set "build_prev_clang=%CQL_CLANG%"
+if %CLANG%==1 set "CQL_CLANG=1"
+call .\env_check.bat compiler vulkan
+set "build_rc=%errorlevel%"
+set "CQL_CLANG=%build_prev_clang%"
+set "build_prev_clang="
+if not "%build_rc%"=="0" exit /b 1
+set "build_rc="
+
 :: choose compile lines
 if %MSVC%==1      set compile_debug=%cl_debug%
 if %MSVC%==1      set compile_release=%cl_release%
@@ -66,7 +77,7 @@ popd
 copy /y src\gpu\vulkan\shaders\*.comp build\shaders\ > NUL
 
 :: optional offline SPIR-V, only the kernels of tests that do not link the query executor still read these
-if %COMPILE_SHADERS% == 1 do (
+if %COMPILE_SHADERS% == 1 (
 	for %%f in (src\gpu\vulkan\shaders\*.comp) do (
  	"%VULKAN_SDK%\Bin\glslc.exe" %%f -o build\shaders\%%~nf.spv || exit /b 1
 	)

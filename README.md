@@ -2,7 +2,9 @@
 
 ComputeQL is a from-scratch, columnar SQL database written in C99 that runs queries on the GPU through [Vulkan](https://en.wikipedia.org/wiki/Vulkan_(API)) compute shaders. You write ordinary SQL (`SELECT ... JOIN ... WHERE ... GROUP BY ...`); the engine parses it, plans and optimizes it, generates a small compute kernel for the query's filter, and runs scans, joins, aggregates and sorts across thousands of GPU threads. It works on any Vulkan 1.x GPU (NVIDIA, AMD, Intel), not just CUDA hardware, and in server mode it speaks the PostgreSQL wire protocol, so `psql` and standard Postgres drivers can connect to it.
 
-The goal is large data: scans, joins and aggregates over tens of millions to billions of rows, where GPU memory bandwidth beats a CPU. (see [Limitations](#limitations)).
+**Contents:** [Performance](#performance) · [How a query runs](#how-a-query-runs) · [SQL and features](#sql-and-features) · [Project structure](#project-structure) · [Requirements](#requirements) · [Building](#building) · [Running](#running) · [Testing](#testing) · [Reproducing the paper](#reproducing-the-paper) · [Limitations](#limitations) · [Future work](#future-work)
+
+The goal is large data: scans, joins and aggregates over tens of millions to billions of rows, where GPU memory bandwidth beats a CPU (see [Limitations](#limitations)).
 
 ## Performance
 
@@ -52,7 +54,7 @@ DuckDB still wins or ties: `COUNT(DISTINCT)` over 4M sessions (0.8×), window `t
 
 The `WHERE` clause is compiled to GLSL for exactly that query shape (shaderc loaded at run time), instead of being interpreted as bytecode. Constants stay in buffers, so queries that differ only in literals share a kernel. On a 3M-row table this is 1.4-7× faster than the interpreter across 29 filter shapes, and an expression that the interpreter cannot run at all (stack depth 12 `OR` chain) drops from 749 ms to 0.9 ms.
 
-To reproduce, see [Tests and benchmarks](#tests-and-benchmarks)
+To reproduce these numbers, see [Testing](#testing) and [Reproducing the paper](#reproducing-the-paper).
 
 ## How a query runs
 
@@ -112,16 +114,22 @@ To reproduce, see [Tests and benchmarks](#tests-and-benchmarks)
 ```
 compute_ql/
 ├── build.bat                 build the engine (MSVC or Clang)
-├── run.bat / test.bat        launch cql.exe / run a sample query
-├── bench_cc.bat              picks cl or clang for the bench scripts (CQL_CLANG)
+├── env_check.bat             checks the machine and says what is missing (called by every script)
+├── run.bat / test.bat        launch cql.exe / smoke test on a fresh database
 ├── build_and_run_tests.bat   build and run every bench_*.c and net_*.c test
-├── run_all_reports.bat       run every suite that writes a report
-├── run_scale_bench.bat       10M-row suite vs SQLite and DuckDB
-├── run_select_scale.bat      10M / 100M / 1B row select suite
-├── run_gpu_transfer.bat      host to VRAM transfer benchmark
-├── run_paper_benchmarks.bat  every experiment of the paper (arg: clear)
+├── bench/                    benchmark and paper scripts
+│   ├── run_scale_bench.bat       10M-row suite vs DuckDB
+│   ├── run_select_scale.bat      10M / 100M / 1B row select suite
+│   ├── run_ssb.bat               Star Schema Benchmark vs DuckDB
+│   ├── run_gpu_transfer.bat      host to VRAM transfer benchmark
+│   ├── run_all_reports.bat       the suites above (except SSB) and the tests in one go
+│   ├── run_paper_reports.bat     every report of the paper: checks the machine, then runs paper.py
+│   ├── paper.py                  the runner: build, every step at one commit, timeouts, summary
+│   ├── paper_steps.py            the experiments of the paper, one named step per call
+│   ├── build_paper_exes.bat      builds the engine and every program the paper run calls
+│   └── bench_prep.bat, bench_cc.bat   shared setup (compiler choice, shaders, cached sqlite object)
 ├── settings.cfg              runtime settings (copied next to cql.exe)
-├── docs/                     design notes, perf handoffs, paper runs
+├── docs/                     design notes (paper tooling and run output stay out of git)
 ├── src/
 │   ├── main.c                unity entry point (includes every .c)
 │   ├── application.c/h       top-level statement dispatch
@@ -140,23 +148,33 @@ compute_ql/
 │   ├── server/               native and PostgreSQL-protocol servers
 │   ├── client/               one-shot and interactive network clients
 │   ├── tests/                correctness + benchmark suites (SQLite/DuckDB), scale/ for 1B rows
-│   └── third_party/          Vulkan headers/loader lib, shaderc/glslang headers, SQLite, DuckDB, stb
-└── build/                    output (cql.exe, shaders/, shaderc_shared.dll, bench_reports/, paper_runs/)
+│   └── third_party/          Vulkan headers and loader lib, shaderc/glslang headers, stb; SQLite and DuckDB go here (see Requirements)
+└── build/                    output (cql.exe, shaders/, bench_reports/, paper_runs/), not in git
 ```
 
+## Requirements
+
+Windows 10/11 x64. `env_check.bat` checks every item below, loads the Visual Studio environment when your shell does not have it, and prints how to fix what is missing:
+
+```bat
+env_check.bat
+```
+
+| Requirement | Used for | How to get it |
+|---|---|---|
+| C compiler: MSVC (VS 2019+ or Build Tools, "Desktop development with C++", includes the Windows SDK) **or** Clang/LLVM 14+ with `lld` | building everything | [Visual Studio](https://visualstudio.microsoft.com/downloads/) / [LLVM](https://releases.llvm.org). Clang is chosen with `set CQL_CLANG=1` (benchmarks) or `build.bat clang`; it still needs the Windows SDK |
+| [Vulkan SDK](https://vulkan.lunarg.com/) (`VULKAN_SDK` set; found under `C:\VulkanSDK` if not) | `shaderc_shared.dll` (kernels are compiled from GLSL at run time), `glslc`, `vulkaninfo` | LunarG installer; open a new shell afterwards |
+| A Vulkan GPU with `shaderFloat64` and a current driver | running anything | the engine skips GPUs without `shaderFloat64` |
+| SQLite amalgamation (`sqlite3.c`, `sqlite3.h`) in `src/third_party/sqlite/` | tests and benchmarks (reference engine) | [sqlite.org/download](https://sqlite.org/download.html), version 3.53.4 was used |
+| DuckDB C library (`duckdb.h`, `duckdb.lib`, `duckdb.dll`) in `src/third_party/duckdb/` | tests and benchmarks (reference engine) | `libduckdb-windows-amd64.zip` from the [DuckDB releases](https://github.com/duckdb/duckdb/releases), version 1.5.5 was used |
+| Python 3.8+ | the paper benchmark run (`bench\run_paper_reports.bat`), standard library only | [python.org](https://www.python.org/downloads/) |
+| 32 GB RAM, about 50 GB free disk | the 1B-row runs (15 GB for the engine alone, more with DuckDB) | smaller machines: see [Testing](#testing) |
+
+The Vulkan headers and `vulkan-1.lib` are vendored in `src/third_party/vulkan`. SQLite and DuckDB are not bundled and are ignored by git.
+
+The scripts are batch files (the paper runner is Python, started by a batch file) meant to be run from `cmd` or PowerShell; they change into the repository root first, so the working directory does not matter. In PowerShell (and in shells started by some editors) a script in the current folder must be called as `.\build.bat`.
+
 ## Building
-
-Windows x64 only today.
-
-### Prerequisites
-
-- **A C compiler**: MSVC (Visual Studio 2017+ or Build Tools, with the Windows SDK) **or** Clang/LLVM 14+ with `lld` (the LLVM installer, or Visual Studio's "C++ Clang tools"). The compiler must be on `PATH`; with MSVC, build from an "x64 Native Tools Command Prompt".
-- **[Vulkan SDK](https://vulkan.lunarg.com/)** (`VULKAN_SDK` set). The build copies `shaderc_shared.dll` from it next to `cql.exe`; kernels are compiled from GLSL with shaderc at run time. The Vulkan headers and `vulkan-1.lib` are vendored in `src/third_party/vulkan`.
-- A GPU with a Vulkan driver supporting `shaderFloat64`.
-
-### Build
-
-From the repository root, in a prompt where the compiler is available:
 
 ```bat
 build.bat            :: MSVC, release (default)
@@ -165,13 +183,13 @@ build.bat debug      :: MSVC, debug
 build.bat clang debug
 ```
 
-This produces `build\cql.exe`, `build\settings.cfg`, `build\shaders\*.comp` and `build\shaderc_shared.dll`. Both compilers need the Windows SDK, so use a Visual Studio developer prompt for either.
+No developer prompt is needed: if the shell has no compiler environment, the script finds Visual Studio with `vswhere` and loads it. The output is `build\cql.exe`, `build\settings.cfg`, `build\shaders\*.comp` and `build\shaderc_shared.dll`.
 
 ## Running
 
 Run from `build\` (shaders and settings are found relative to the exe).
 
-```
+```bat
 cd build
 
 :: one-shot query
@@ -195,24 +213,82 @@ cql.exe --connect=127.0.0.1:5433 --query="USE shop; SELECT * FROM products;"
 cql.exe --serve-pg=5432
 ```
 
-Other flags: `--gpu=vulkan`, `--settings=<path>`, `--log-level=error|warn|info|verbose`.
-### Tests and benchmarks
+Other flags: `--gpu=vulkan`, `--settings=<path>`, `--log-level=error|warn|info|verbose`. Databases are stored in `build\cql_data\<name>`.
 
-The suites compare against SQLite and DuckDB, which are not bundled. Download the [SQLite amalgamation](https://sqlite.org/download.html) (`sqlite3.c`, `sqlite3.h`) into `src/third_party/sqlite/` and the [DuckDB C library](https://github.com/duckdb/duckdb/releases) (`libduckdb-windows-amd64.zip`: `duckdb.h`, `duckdb.lib`, `duckdb.dll`) into `src/third_party/duckdb/`. The test scripts build with MSVC by default. Run `set CQL_CLANG=1` first to build them (and `cql.exe`) with Clang instead. Clang builds keep a separate cached SQLite object (`sqlite3_clang.obj`).
+## Testing
+
+Run these from the repository root, in this order. Each script runs the environment check first and stops with a list of what is missing.
+
+**1. Smoke test** (a few seconds, needs only `build.bat`). Creates a fresh database, inserts three rows and checks the rows of a filtered `SELECT`:
 
 ```bat
-build_and_run_tests.bat    :: every bench_*.c / net_*.c test -> build\bench_reports\*.md
-run_scale_bench.bat        :: 10M-row suite (--no_duckdb, --no_sqlite, --only=<label>)
-run_select_scale.bat       :: 10M / 100M / 1B rows (--no_duckdb, --rows=N)
-run_all_reports.bat        :: everything above plus the transfer benchmark
+build.bat
+test.bat
 ```
 
-The 1B-row suite needs about 15 GB of RAM for ComputeQL alone, and more if DuckDB loads its own copy (pass `--duckdb_max_rows=100000000` to skip it at 1B).
+**2. Correctness suites.** Builds the engine and every `src\tests\bench_*.c` and `net_*.c` program, runs them all and lists the ones that exited non-zero. The correctness suites compare results with SQLite or DuckDB and write a report only with rows for what failed (an empty section means it passed):
+
+```bat
+build_and_run_tests.bat
+```
+
+Reports: `build\bench_reports\*.md`. The first run compiles SQLite once (cached as `build\sqlite3.obj`); use `set CQL_CLANG=1` first to build with Clang instead of MSVC.
+
+**3. Benchmarks against DuckDB.** Each builds its program and runs it. Extra arguments pass through to the program:
+
+```bat
+bench\run_scale_bench.bat                       :: 10M-row, 30-column suite (37 queries), --no_duckdb, --only=<label>
+bench\run_select_scale.bat                      :: 10M, 100M and 1B rows, one process per size; --rows=N runs a single size
+bench\run_ssb.bat --sf=1                        :: Star Schema Benchmark; bench\run_ssb.bat build only compiles
+bench\run_gpu_transfer.bat                      :: host to VRAM transfer rates
+bench\run_all_reports.bat                       :: everything above (except bench\run_ssb.bat), prints which steps failed at the end
+```
+
+Reports: `build\bench_reports\` (`xlarge_report.md`, `select_scale_<rows>_report.md`, `gpu_transfer_report.txt`).
+
+The 1B-row run needs about 15 GB of RAM for ComputeQL alone, and more when DuckDB loads its own copy. On a smaller machine run `bench\run_select_scale.bat --duckdb_max_rows=100000000` (skips DuckDB at 1B) or `--rows=100000000`.
+
+**Troubleshooting**
+
+| Message | Fix |
+|---|---|
+| `Visual Studio C++ tools not found` | install the "Desktop development with C++" workload |
+| `the Windows SDK is not in the include path` | add a Windows 10/11 SDK in the Visual Studio installer |
+| `Vulkan SDK not found` / `shaderc_shared.dll is missing` | install the Vulkan SDK, open a new shell |
+| `no Vulkan device reports shaderFloat64` | update the GPU driver or use a GPU that supports it |
+| `sqlite3.c ... not found`, `duckdb.lib ... not found` | place the files as in [Requirements](#requirements) |
+| `'xyz.bat' is not recognized` | call it as `.\xyz.bat`; the shell does not search the current folder |
+
+## Reproducing the paper
+
+One command produces every report the paper takes its numbers from. It needs Python 3.8 or newer (standard library only):
+
+```bat
+bench\run_paper_reports.bat
+```
+
+It checks the machine (same checks as `env_check.bat`), builds the engine and every benchmark program once with `bench\build_paper_exes.bat`, and runs each experiment of `bench\paper_steps.py` as a named step (default, scaling, router, interleaved, sweep, library comparison, specialized modules, 1B rows with each engine in its own process, failure injection and others), then the transfer and pipeline-creation benchmarks. It only produces the logs and reports; turning them into tables or a document is left to your own tooling.
+
+```bat
+bench\run_paper_reports.bat check                         :: only check the machine
+bench\run_paper_reports.bat --dry-run                      :: check, then list the steps without running them
+bench\run_paper_reports.bat --list                         :: the steps and what each measures
+bench\run_paper_reports.bat --only spinwarm treeshort      :: run named steps only (after the build), comma or space separated
+bench\run_paper_reports.bat --skip-build                   :: reuse the executables in build\ (must be from this commit)
+```
+
+- **Time and machine.** A full run takes more than a day. The timings are only meaningful on an otherwise idle machine, so the run refuses to start when the CPU or GPU is busy (measured with `typeperf`; `--skip-idle-check` overrides, and the timings are then not usable). Do not use the machine, edit, build or pull in the checkout while it runs.
+- **Same commit.** Every step runs at the commit printed at the start, the run stops if the commit or a tracked file changes, and the commit of every step is written to `build\paper_runs\commits.txt`. Commit your changes before starting (`--allow-dirty` overrides). Without git the run is labelled `nogit`.
+- **Output.** `build\paper_runs\<step>\` holds the logs of each step, `build\paper_runs\runner_summary.txt` the exit code and time of each step, `build\runner_<n>\` the runner's own logs (`<n>` counts runs). An earlier `build\paper_runs` is moved to `build\paper_runs_before_<n>` first. A step that runs longer than 12 hours is killed (`--step-timeout-hours N` changes it). A failed step is recorded and the run goes on; the exit code is non-zero when any step failed. The step list is in `bench\paper_steps.py`, the runner in `bench\paper.py`.
+- **Cold runs and driver caches.** Cold-start steps delete the engine's shader and pipeline caches and switch off the driver's own pipeline cache with the AMD variable `AMD_VK_USE_PIPELINE_CACHE=0`. On another driver set its equivalent first (for example `MESA_SHADER_CACHE_DISABLE=true` for Mesa), and see the header of `bench\paper_steps.py`.
+- **Smaller machines.** Steps at 1B rows need the RAM given above. `python bench\paper_steps.py <step> no1b` skips them when a step is run directly, and `--only` selects the other steps.
+
+A single step can also be run directly, for example `python bench\paper_steps.py spinwarm` after `bench\build_paper_exes.bat` (options `clear` and `no1b`, `--list` shows the steps, `--trace` prints the runs without making them). Its output goes to `build\paper_runs`, like a full run's.
 
 ## Limitations
 
 - **Small queries.** A GPU dispatch has fixed submit/wait cost; for small tables SQLite or DuckDB will be faster. Tuning targets 10M+ rows.
-- **No durability story.** No transactions, WAL, crash recovery, concurrent writers, or authentication
+- **No durability story.** No transactions, WAL, crash recovery, concurrent writers, or authentication.
 - **SQL coverage.** No recursive CTEs or `UNION`/`INTERSECT`/`EXCEPT`; window functions run on the CPU; the optimizer reorders only the inner joins before the first `LEFT JOIN` and does not search whole plan alternatives.
 - **Platform.** Windows only, and needs a working Vulkan driver.
 - **Hardware coverage.** All numbers come from a single GPU (RX 6700 XT).

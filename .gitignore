@@ -10,3 +10,7 @@ profile.json
 /src/third_party/sqlite/
 # paper benchmark runs and docx build scratch
 /docs/paper_runs/
+# reports written when a test is run from the repo root
+/bench_reports/
+
+__pycache__/
